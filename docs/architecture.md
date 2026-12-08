@@ -43,8 +43,8 @@
 | scoring-worker | `services.scoring_worker` | asyncio + `ProcessPoolExecutor` (батчи) | `transactions.enriched.v1` | `transactions.scored.v1` | 9103 |
 | decision-service | `services.decision_service` | asyncio | `transactions.scored.v1` | `decisions.v1`, PubSub `alerts.*`, `stats.tick` | 9104 |
 | ledger-service | `services.ledger_service` | asyncio | `transactions.v1`, `decisions.v1` | Postgres (ledger), `ledger.v1` | 9105 |
-| ws-gateway | `services.ws_gateway` | asyncio, 1 подписка PubSub → fan-out на WS-клиенты | PubSub | WebSocket `/ws`, статика `dashboard/` | 8001 |
-| loadgen | `services.loadgen` | `multiprocessing` (N процессов) × asyncio + token bucket | PubSub `loadgen.control` | HTTP ingest-api или `transactions.v1` | 8002 (control API + metrics) |
+| ws-gateway | `services.ws_gateway` | asyncio, 1 подписка PubSub → fan-out на WS-клиенты через очередь на клиента (1000 кадров, при переполнении кадр отбрасывается, `txg_ws_dropped_total`) | PubSub | WebSocket `/ws`, статика `dashboard/` | 8001 |
+| loadgen | `services.loadgen` | `multiprocessing` (N процессов) × asyncio: token bucket + `TXG_LOADGEN_CONCURRENCY` параллельных отправителей на процесс | PubSub `loadgen.control` | HTTP ingest-api или `transactions.v1` | 8002 (control API + metrics) |
 
 Метрики каждого сервиса: `/metrics` на указанном порту. У HTTP-сервисов это тот же порт.
 
@@ -62,7 +62,8 @@
 
 Семантика доставки:
 - Продюсер: `acks=all`, `enable_idempotence=True`, `linger_ms=5`, сжатие `lz4`.
-- Консьюмер: `enable_auto_commit=False`. Offset коммитится после успешной обработки (at-least-once), по партиции только непрерывный префикс завершённых offset'ов, потому что обработка параллельна по ключам.
+- Консьюмер: `enable_auto_commit=False`. Offset коммитится после успешной обработки (at-least-once), по партиции только непрерывный префикс завершённых offset'ов, потому что обработка параллельна по ключам. Коммит раз в секунду и при rebalance/остановке; в полёте до `TXG_MAX_INFLIGHT` задач.
+- Redis-пул блокирующий (`TXG_REDIS_MAX_CONNECTIONS`): задачи ждут свободное соединение. Пул redis-py по умолчанию при inflight больше 100 бросает `Too many connections`, и события уходят в retry.
 - Идемпотентность: перед обработкой проверяется `idem:{group}:{event_id}`, ключ ставится **только после** успеха. Ставить его до обработки нельзя: kill -9 посреди обработки превратит событие в «дубль» и оно потеряется. Падение между handler и `SET` даёт повторную обработку, поэтому побочные эффекты должны быть идемпотентны сами (UNIQUE в ledger).
 - Retry: при временной ошибке до 3 попыток в процессе с экспоненциальной паузой. Если не помогло, событие уходит в `.retry.v1` с заголовками `x-attempt` и `x-not-before` (пауза 1, 2, 4, 8 с: консьюмер ждёт до этого момента, прежде чем обработать), после `x-attempt>=5` в `.dlq.v1` с заголовками `x-error`, `x-original-topic`. Невалидное событие (не прошло схему) сразу идёт в DLQ.
 - Rebalance: `ConsumerRebalanceListener`. В `on_partitions_revoked` дождаться задач по отзываемым партициям и закоммитить их offset. Метрика `txg_rebalances_total`.
@@ -112,7 +113,7 @@ Saga в ledger-service: `transaction.created` → hold. Затем `decision.mad
 | `alerts.decline`, `alerts.review` | PubSub каналы | алерты в дашборд | — |
 | `stats.tick` | PubSub канал | агрегаты раз в секунду от decision-service | — |
 
-Обновление окон признаков: Lua-скрипт или `MULTI` (ZADD + ZREMRANGEBYSCORE + ZCOUNT + EXPIRE) за один round-trip.
+Обновление окон признаков: Lua-скрипт через `EVALSHA` за один round-trip. Стоимость скрипта растёт с числом записей в 24-часовом окне счёта, поэтому loadgen по умолчанию раскладывает поток на 100k счетов (`lg-000000…`): на 1000 счетах Redis упирается в CPU уже около 750 событий/с.
 
 Почему здесь Redis PubSub, а не Kafka: алерты и управление loadgen нужны «здесь и сейчас» всем подписчикам, хранить и перечитывать их не требуется, задержка важнее гарантий. Всё, что должно переживать сбой, идёт через Kafka.
 
@@ -142,9 +143,13 @@ Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
 
 Режимы:
 - `http`: полный путь через ingest-api, Postgres и outbox. Реалистичный потолок на ноутбуке около 2–10k RPS (зависит от железа). Дальше растёт латентность ingest.
-- `kafka`: loadgen пишет `transaction.created` прямо в `transactions.v1`, минуя HTTP и БД. Позволяет нагрузить конвейер до 100k событий/с.
+- `kafka`: loadgen пишет `transaction.created` прямо в `transactions.v1`, минуя HTTP и БД. Сам loadgen (4 процесса) выдаёт до ~30k событий/с точно по цели и около 33k при цели 100k (упирается в CPU).
 
-Сценарий демонстрации: поднять RPS → scoring-worker упирается в CPU → в Grafana растёт consumer lag → `make scale s=scoring-worker n=4` → rebalance (пауза, всплеск) → throughput растёт, lag уходит.
+`fraud_rate` означает долю строк-фрода в потоке, а не долю серий.
+
+Потолок конвейера (замер на 16 ядрах, всё в одном compose): Python-консьюмер обрабатывает около 1000 сообщений/с на процесс, а транзакция проходит пять консьюмеров (feature, scoring, decision и дважды ledger). Один инстанс каждого сервиса держит около 1000 tx/s с e2e p99 0.17 с. Масштабирование поднимает потолок до ~2000–2500 решений/с, дальше упирается в CPU хоста. Цифры выше этого показывают рост lag, а не обработку.
+
+Сценарий демонстрации: поднять RPS выше ~1000 → feature-worker и ledger-service первыми упираются в CPU → в Grafana растёт consumer lag → `make scale s=feature-worker n=4` (и следующих по цепочке) → rebalance (пауза, всплеск) → throughput растёт, lag уходит.
 
 ## 9. Наблюдаемость
 
@@ -171,6 +176,7 @@ Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
 | `txg_outbox_pending` | gauge | — |
 | `txg_loadgen_target_rps` / `txg_loadgen_sent_total` | gauge / counter | mode, process |
 | `txg_ws_connections` | gauge | instance |
+| `txg_ws_dropped_total` | counter | instance |
 | `http_*` | стандартные метрики FastAPI-инструментации | — |
 
 Consumer lag снимает `kafka-exporter` (`kafka_consumergroup_lag`).

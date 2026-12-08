@@ -53,14 +53,14 @@
 - [x] сумма `held` по счетам равна сумме транзакций в статусе review
 
 ## Этап 3. Realtime и управление нагрузкой
-- [ ] loadgen: N процессов (`multiprocessing`) × asyncio, token bucket, режимы `http`/`kafka`, control API `POST/GET /config`, подписка на `loadgen.control`
-- [ ] decision-service публикует `alerts.*` и `stats.tick`
-- [ ] ws-gateway: одна PubSub-подписка на инстанс, fan-out в WS, heartbeat, раздача `dashboard/`
-- [ ] dashboard: лог-ползунок 100–100 000, fraud rate, режим, счётчики, лента алертов, ссылки на Grafana
+- [x] loadgen: N процессов (`multiprocessing`) × asyncio, token bucket, режимы `http`/`kafka`, control API `POST/GET /config`, подписка на `loadgen.control`
+- [x] decision-service публикует `alerts.*` и `stats.tick`
+- [x] ws-gateway: одна PubSub-подписка на инстанс, fan-out в WS, heartbeat, раздача `dashboard/`
+- [x] dashboard: лог-ползунок 100–100 000, fraud rate, режим, счётчики, лента алертов, ссылки на Grafana
 
 Приёмка:
-- [ ] движение ползунка меняет `txg_loadgen_target_rps`, и фактический RPS в Grafana догоняет его за 5 с или быстрее (в пределах возможностей железа)
-- [ ] при двух инстансах ws-gateway алерты получают клиенты обоих
+- [x] движение ползунка меняет `txg_loadgen_target_rps`, и фактический RPS в Grafana догоняет его за 5 с или быстрее (в пределах возможностей железа)
+- [x] при двух инстансах ws-gateway алерты получают клиенты обоих
 
 ## Этап 4. Наблюдаемость: дашборды и алерты
 - [ ] Grafana provisioning: Overview, Workers, Infra (§9)
@@ -74,4 +74,5 @@
 ## Этап 5. Нагрузка, хаос, отчёт
 - [ ] k6-сценарий для HTTP-пути
 - [ ] хаос: kill воркера, `make scale`, перезапуск Kafka-брокера, недоступность Redis (что деградирует и как восстанавливается)
+- [ ] производительность консьюмера (сейчас ~1 мс CPU на сообщение: asyncio, redis-py, OTel-инструментация Redis, aiokafka): hiredis, `max_batch_size` продюсера (в бенчмарке 16 КБ → 256 КБ даёт вдвое меньше CPU на отправку), меньше round-trip в Redis на событие; окна 24h через часовые бакеты вместо O(n) ZSET
 - [ ] README: архитектура, запуск за 3 команды, скриншоты Grafana, таблица результатов (max RPS по режимам, p99, время восстановления lag после rebalance), принятые решения и компромиссы
