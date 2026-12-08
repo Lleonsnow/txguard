@@ -38,7 +38,7 @@
 | Сервис | Модуль | Модель конкурентности | Вход | Выход | Порт |
 |---|---|---|---|---|---|
 | ingest-api | `services.ingest_api` | asyncio (uvicorn) | HTTP | Postgres (tx + outbox) | 8000 |
-| outbox-relay | `services.outbox_relay` | asyncio, `SELECT … FOR UPDATE SKIP LOCKED` батчами | outbox | `transactions.v1` | 9101 (metrics) |
+| outbox-relay | `services.outbox_relay` | asyncio, батчи под `pg_try_advisory_xact_lock`: N инстансов, публикует один (HA без нарушения порядка) | outbox | `transactions.v1` | 9101 (metrics) |
 | feature-worker | `services.feature_worker` | asyncio, параллельно по ключам, последовательно внутри ключа | `transactions.v1` | `transactions.enriched.v1` | 9102 |
 | scoring-worker | `services.scoring_worker` | asyncio + `ProcessPoolExecutor` (батчи) | `transactions.enriched.v1` | `transactions.scored.v1` | 9103 |
 | decision-service | `services.decision_service` | asyncio | `transactions.scored.v1` | `decisions.v1`, PubSub `alerts.*`, `stats.tick` | 9104 |
@@ -62,7 +62,8 @@
 
 Семантика доставки:
 - Продюсер: `acks=all`, `enable_idempotence=True`, `linger_ms=5`, сжатие `lz4`.
-- Консьюмер: `enable_auto_commit=False`. Offset коммитится после успешной обработки (at-least-once). Дубли отсекает идемпотентность (раздел 5).
+- Консьюмер: `enable_auto_commit=False`. Offset коммитится после успешной обработки (at-least-once), по партиции только непрерывный префикс завершённых offset'ов, потому что обработка параллельна по ключам.
+- Идемпотентность: перед обработкой проверяется `idem:{group}:{event_id}`, ключ ставится **только после** успеха. Ставить его до обработки нельзя: kill -9 посреди обработки превратит событие в «дубль» и оно потеряется. Падение между handler и `SET` даёт повторную обработку, поэтому побочные эффекты должны быть идемпотентны сами (UNIQUE в ledger).
 - Retry: при временной ошибке до 3 попыток в процессе с экспоненциальной паузой. Если не помогло, событие уходит в `.retry.v1` с заголовком `x-attempt`, после `x-attempt>=5` в `.dlq.v1` с заголовками `x-error`, `x-original-topic`. Невалидное событие (не прошло схему) сразу идёт в DLQ.
 - Rebalance: `ConsumerRebalanceListener`. В `on_partitions_revoked` дождаться задач по отзываемым партициям и закоммитить их offset. Метрика `txg_rebalances_total`.
 - Graceful shutdown по SIGTERM: перестать брать новые сообщения, дождаться in-flight задач (таймаут 25 с), закоммитить, закрыть продюсер.
@@ -105,7 +106,7 @@ Saga в ledger-service: `transaction.created` → hold. Затем `decision.mad
 | `feat:{account_id}:tx` | ZSET (score=ts, member=`tx_id:amount`) | скользящие окна count/sum | 24h |
 | `feat:{account_id}:countries` | ZSET (member=country) | distinct countries 24h | 24h |
 | `feat:{account_id}:devices` | ZSET (member=device_id) | distinct devices / new device | 30d |
-| `idem:{group}:{event_id}` | STRING (`SET NX EX`) | идемпотентность консьюмеров | 24h |
+| `idem:{group}:{event_id}` | STRING (`EXISTS` до обработки, `SET EX` после успеха) | идемпотентность консьюмеров | 24h |
 | `loadgen:config` | HASH | текущие `rps, fraud_rate, mode, accounts` | — |
 | `loadgen.control` | PubSub канал | изменение конфига рассылается всем процессам loadgen | — |
 | `alerts.decline`, `alerts.review` | PubSub каналы | алерты в дашборд | — |

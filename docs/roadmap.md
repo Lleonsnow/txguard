@@ -27,16 +27,16 @@
 - [x] Prometheus видит все targets в состоянии `UP`
 
 ## Этап 1. Надёжный конвейер
-- [ ] Postgres + Alembic: `transactions`, `outbox`, `accounts`, `ledger_entries`
-- [ ] ingest-api пишет транзакцию и outbox в одной транзакции БД; есть батч-эндпоинт `POST /transactions:batch`
-- [ ] outbox-relay: `SKIP LOCKED`, батчи, метрика `txg_outbox_pending`, корректная работа при 2+ инстансах
-- [ ] базовый consumer в `common/kafka`: ручной commit, идемпотентность через Redis, retry → `.retry.v1` → `.dlq.v1`, rebalance listener, graceful shutdown, метрики и спаны
-- [ ] обработка параллельно по ключам с сохранением порядка внутри ключа, ограничение inflight (backpressure)
-- [ ] при остановке вызывать `shutdown()` у Tracer/Meter/LoggerProvider, чтобы не терять последние спаны и логи; stdlib-логи (aiokafka, uvicorn) пропускать через structlog
+- [x] Postgres + Alembic: `transactions`, `outbox`, `accounts`, `ledger_entries`
+- [x] ingest-api пишет транзакцию и outbox в одной транзакции БД; есть батч-эндпоинт `POST /transactions:batch`
+- [x] outbox-relay: батчи, метрика `txg_outbox_pending`, корректная работа при 2+ инстансах (advisory lock вместо `SKIP LOCKED`, иначе ломается порядок по ключу)
+- [x] базовый consumer в `common/kafka`: ручной commit, идемпотентность через Redis, retry → `.retry.v1` → `.dlq.v1`, rebalance listener, graceful shutdown, метрики и спаны
+- [x] обработка параллельно по ключам с сохранением порядка внутри ключа, ограничение inflight (backpressure)
+- [x] при остановке вызывать `shutdown()` у Tracer/Meter/LoggerProvider, чтобы не терять последние спаны и логи; stdlib-логи (aiokafka, uvicorn) пропускать через structlog
 
 Приёмка:
-- [ ] integration-тесты (testcontainers): дубль события обрабатывается один раз; ядовитое сообщение уходит в DLQ; `kill -9` консьюмера не теряет сообщения и не создаёт двойных эффектов
-- [ ] при остановке relay события копятся в outbox и уходят после рестарта
+- [x] integration-тесты (testcontainers): дубль события обрабатывается один раз; ядовитое сообщение уходит в DLQ; `kill -9` консьюмера не теряет сообщения и не создаёт двойных эффектов
+- [x] при остановке relay события копятся в outbox и уходят после рестарта
 
 ## Этап 2. Признаки, ML, скоринг, решения, ledger
 - [ ] `domain/synthetic.py` со сценариями фрода, `domain/features.py`, `domain/rules.py`, `domain/decision.py` (чистые функции, unit-тесты)
