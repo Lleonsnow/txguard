@@ -20,6 +20,14 @@ make up       # весь стек
 
 loadgen (или k6 через ingest-api + outbox) → `transactions.v1` → feature-worker (окна в Redis) → scoring-worker (микробатчи в ProcessPool) → decision-service → ledger-service (saga в Postgres). Алерты и `stats.tick` идут через Redis PubSub → ws-gateway → браузер. Трейсы, метрики и логи: OpenTelemetry → Tempo / Prometheus / Loki → Grafana.
 
+## Денежное ядро
+
+При approve ledger-service не делает capture сразу: платёж переходит в `charging`, в `ledger.v1` уходит `ledger.charge_requested`, payments-service вызывает PSP (`psp-emulator`, http://localhost:8003). PSP присылает подписанный HMAC webhook в ingest-api (`POST /webhooks/psp`), тот дедуплицирует его по `provider_event_id` и через outbox публикует в `payments.v1`; ledger-service делает capture (успех) или release (отказ). Refund: `POST /transactions/{id}/refunds` с `Idempotency-Key`. Reconciler раз в `TXG_RECONCILE_INTERVAL_SECONDS` сверяет settlements PSP с ledger и восстанавливает потерянные webhook'и. Лимиты на hold: `TXG_LIMIT_PER_TX`, `TXG_LIMIT_DAILY`.
+
+Для нагрузочных прогонов PSP отключается: `TXG_PSP_ENABLED=false make up` (approve делает capture сразу, как до денежного ядра). Сбои PSP задаются `TXG_PSP_FAIL_5XX_RATE`, `TXG_PSP_TIMEOUT_RATE`, `TXG_PSP_WEBHOOK_DUP_RATE`, `TXG_PSP_WEBHOOK_LOSS_RATE` и др. (см. `.env.example`).
+
+Порты: psp-emulator 8003, метрики payments-service 9106, reconciler 9107 (внутри compose).
+
 ## Результаты
 
 Замеры на одной машине (16 ядер), весь стек в одном docker compose.
