@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from txguard.common.config import Settings
 from txguard.common.db import close_db, init_db
 from txguard.common.ids import new_uuid7
-from txguard.common.models import AccountRow, LedgerEntryRow
+from txguard.common.models import AccountRow, LedgerEntryRow, PaymentRow
 from txguard.events.decision import Decision
 from txguard.services.ledger_service import worker as ledger_worker
 from txguard.services.ledger_service.saga import (
@@ -21,6 +21,7 @@ from txguard.services.ledger_service.saga import (
     HoldMissingError,
     apply_decision,
     apply_hold,
+    apply_psp_charge_failed,
     apply_psp_charge_succeeded,
 )
 from txguard.services.ledger_service.worker import _apply_batch, _Op
@@ -310,3 +311,84 @@ async def test_psp_decline_after_approve_keeps_hold_for_charge(
         assert account is not None
         assert account.held == 0
         assert account.balance == INITIAL_BALANCE - amount
+
+
+@pytest.mark.asyncio
+async def test_psp_charge_failed_releases_hold_once(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tx_id = new_uuid7()
+    account_id = "acc-psp-fail"
+    amount = Decimal("20.00")
+    async with session_factory() as session:
+        await apply_hold(
+            session, transaction_id=tx_id, account_id=account_id, amount=amount, **_HOLD_KW
+        )
+        await apply_decision(
+            session,
+            transaction_id=tx_id,
+            account_id=account_id,
+            amount=amount,
+            decision=Decision.APPROVE,
+            psp_enabled=True,
+        )
+        kind, _ = await apply_psp_charge_failed(
+            session, transaction_id=tx_id, account_id=account_id, amount=amount
+        )
+        assert kind == "funds_released"
+        kind, _ = await apply_psp_charge_failed(
+            session, transaction_id=tx_id, account_id=account_id, amount=amount
+        )
+        assert kind == "funds_released"
+        kind, _ = await apply_psp_charge_succeeded(
+            session, transaction_id=tx_id, account_id=account_id, amount=amount
+        )
+        assert kind == "funds_released"
+        await session.commit()
+
+        account = await session.get(AccountRow, account_id)
+        assert account is not None
+        assert account.held == 0
+        assert account.balance == INITIAL_BALANCE
+        payment = await session.get(PaymentRow, tx_id)
+        assert payment is not None
+        assert payment.status == "failed"
+        assert payment.captured == 0
+        entries = await session.scalar(
+            select(func.count())
+            .select_from(LedgerEntryRow)
+            .where(LedgerEntryRow.transaction_id == tx_id)
+        )
+        assert entries == 2
+
+
+@pytest.mark.asyncio
+async def test_daily_limit_ignores_released_holds(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    account_id = "acc-limit-rel"
+    limits = {**_HOLD_KW, "default_daily": Decimal("100.00")}
+    first, second, third = new_uuid7(), new_uuid7(), new_uuid7()
+    async with session_factory() as session:
+        _, created, _ = await apply_hold(
+            session, transaction_id=first, account_id=account_id, amount=Decimal("80.00"), **limits
+        )
+        assert created
+        _, created, exceeded = await apply_hold(
+            session, transaction_id=second, account_id=account_id, amount=Decimal("30.00"), **limits
+        )
+        assert not created and exceeded
+
+        await apply_decision(
+            session,
+            transaction_id=first,
+            account_id=account_id,
+            amount=Decimal("80.00"),
+            decision=Decision.DECLINE,
+            psp_enabled=False,
+        )
+        _, created, exceeded = await apply_hold(
+            session, transaction_id=third, account_id=account_id, amount=Decimal("90.00"), **limits
+        )
+        await session.commit()
+        assert created and not exceeded
