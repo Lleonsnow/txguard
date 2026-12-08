@@ -16,7 +16,6 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from txguard.common.config import Settings, get_settings
@@ -24,7 +23,7 @@ from txguard.common.db import close_db, get_session_factory, init_db
 from txguard.common.ids import new_uuid7
 from txguard.common.logging import get_logger, setup_logging, shutdown_logging
 from txguard.common.metrics import TXG_WEBHOOKS_TOTAL
-from txguard.common.models import OutboxRow, PspEventRow, RefundRow, TransactionRow
+from txguard.common.models import OutboxRow, RefundRow, TransactionRow
 from txguard.common.telemetry import setup_telemetry, shutdown_telemetry
 from txguard.events.envelope import EventEnvelope
 from txguard.events.payments import (
@@ -244,7 +243,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         x_psp_signature: str | None = Header(default=None, alias="X-PSP-Signature"),
     ) -> dict[str, str]:
-        body = await request.body()
+        try:
+            body = await request.body()
+        except Exception:
+            return {"status": "disconnected"}
         outcome = _verify_psp_signature(cfg.psp_webhook_secret, body, x_psp_signature)
         if outcome is not None:
             TXG_WEBHOOKS_TOTAL.labels(outcome=outcome).inc()
@@ -292,34 +294,182 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         propagate.inject(headers)
         headers["event-type"] = event_type
         account_id = payload_model.account_id
+        payload_json = envelope.model_dump(mode="json")
 
         factory = get_session_factory()
         async with factory() as session:
-            try:
-                session.add(
-                    PspEventRow(
-                        provider_event_id=provider_event_id,
-                        event_type=event_type,
-                        payload=envelope.model_dump(mode="json"),
-                    )
-                )
-                session.add(
-                    OutboxRow(
-                        aggregate_id=account_id,
-                        topic=PAY_TOPIC,
-                        key=account_id,
-                        payload=envelope.model_dump(mode="json"),
-                        headers=headers,
-                    )
-                )
-                await session.commit()
-            except IntegrityError:
+            inserted = await session.scalar(
+                text(
+                    "INSERT INTO psp_events (provider_event_id, event_type, payload)"
+                    " VALUES (:provider_event_id, :event_type, CAST(:payload AS jsonb))"
+                    " ON CONFLICT (provider_event_id) DO NOTHING"
+                    " RETURNING id"
+                ),
+                {
+                    "provider_event_id": provider_event_id,
+                    "event_type": event_type,
+                    "payload": json.dumps(payload_json),
+                },
+            )
+            if inserted is None:
                 await session.rollback()
                 TXG_WEBHOOKS_TOTAL.labels(outcome="duplicate").inc()
                 return {"status": "duplicate"}
+            await session.execute(
+                text(
+                    "INSERT INTO outbox (aggregate_id, topic, key, payload, headers)"
+                    " VALUES (:aggregate_id, :topic, :key, CAST(:payload AS jsonb),"
+                    " CAST(:headers AS jsonb))"
+                ),
+                {
+                    "aggregate_id": account_id,
+                    "topic": PAY_TOPIC,
+                    "key": account_id,
+                    "payload": json.dumps(payload_json),
+                    "headers": json.dumps(headers),
+                },
+            )
+            await session.commit()
 
         TXG_WEBHOOKS_TOTAL.labels(outcome="ok").inc()
         return {"status": "ok"}
+
+    @app.post("/webhooks/psp:batch")
+    async def psp_webhook_batch(request: Request) -> dict[str, int]:
+        try:
+            body = await request.body()
+        except Exception:
+            return {"ok": 0, "duplicate": 0, "error": 1}
+        outcome = _verify_psp_signature(
+            cfg.psp_webhook_secret, body, request.headers.get("X-PSP-Signature")
+        )
+        if outcome is not None:
+            TXG_WEBHOOKS_TOTAL.labels(outcome=outcome).inc()
+            raise HTTPException(status_code=401, detail=outcome)
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=401, detail="bad_payload") from exc
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            raise HTTPException(status_code=422, detail="items_required")
+
+        ok = 0
+        duplicate = 0
+        rows_psp: list[dict[str, object]] = []
+        rows_outbox: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            event_type = str(raw.get("event_type", ""))
+            provider_event_id = str(raw.get("provider_event_id", ""))
+            if not provider_event_id or provider_event_id in seen:
+                continue
+            seen.add(provider_event_id)
+            payload_data = {k: v for k, v in raw.items() if k != "event_type"}
+            try:
+                if event_type == "psp.charge_succeeded":
+                    payload_model: (
+                        PspChargeSucceeded | PspChargeFailed | PspRefundSucceeded | PspRefundFailed
+                    ) = PspChargeSucceeded.model_validate(payload_data)
+                elif event_type == "psp.charge_failed":
+                    payload_model = PspChargeFailed.model_validate(payload_data)
+                elif event_type == "psp.refund_succeeded":
+                    payload_model = PspRefundSucceeded.model_validate(payload_data)
+                elif event_type == "psp.refund_failed":
+                    payload_model = PspRefundFailed.model_validate(payload_data)
+                else:
+                    continue
+            except Exception:
+                continue
+            envelope = EventEnvelope(
+                event_id=new_uuid7(),
+                event_type=event_type,
+                event_version=1,
+                occurred_at=datetime.now(UTC),
+                producer="psp-emulator",
+                payload=payload_model,
+            )
+            headers: dict[str, str] = {}
+            propagate.inject(headers)
+            headers["event-type"] = event_type
+            payload_json = envelope.model_dump(mode="json")
+            rows_psp.append(
+                {
+                    "provider_event_id": provider_event_id,
+                    "event_type": event_type,
+                    "payload": json.dumps(payload_json),
+                }
+            )
+            rows_outbox.append(
+                {
+                    "aggregate_id": payload_model.account_id,
+                    "topic": PAY_TOPIC,
+                    "key": payload_model.account_id,
+                    "payload": json.dumps(payload_json),
+                    "headers": json.dumps(headers),
+                    "provider_event_id": provider_event_id,
+                }
+            )
+
+        if not rows_psp:
+            return {"ok": 0, "duplicate": 0}
+
+        factory = get_session_factory()
+        async with factory() as session:
+            inserted_ids = (
+                (
+                    await session.execute(
+                        text(
+                            "INSERT INTO psp_events (provider_event_id, event_type, payload)"
+                            " SELECT u.provider_event_id, u.event_type, u.payload::jsonb"
+                            " FROM unnest("
+                            "  CAST(:ids AS text[]), CAST(:types AS text[]),"
+                            "  CAST(:payloads AS text[])"
+                            " ) AS u(provider_event_id, event_type, payload)"
+                            " ON CONFLICT (provider_event_id) DO NOTHING"
+                            " RETURNING provider_event_id"
+                        ),
+                        {
+                            "ids": [r["provider_event_id"] for r in rows_psp],
+                            "types": [r["event_type"] for r in rows_psp],
+                            "payloads": [r["payload"] for r in rows_psp],
+                        },
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            inserted = set(inserted_ids)
+            duplicate = len(rows_psp) - len(inserted)
+            out_rows = [r for r in rows_outbox if r["provider_event_id"] in inserted]
+            if out_rows:
+                await session.execute(
+                    text(
+                        "INSERT INTO outbox (aggregate_id, topic, key, payload, headers)"
+                        " SELECT u.aggregate_id, u.topic, u.key, u.payload::jsonb, u.headers::jsonb"
+                        " FROM unnest("
+                        "  CAST(:aggregates AS text[]), CAST(:topics AS text[]),"
+                        "  CAST(:keys AS text[]), CAST(:payloads AS text[]),"
+                        "  CAST(:headers AS text[])"
+                        " ) AS u(aggregate_id, topic, key, payload, headers)"
+                    ),
+                    {
+                        "aggregates": [r["aggregate_id"] for r in out_rows],
+                        "topics": [r["topic"] for r in out_rows],
+                        "keys": [r["key"] for r in out_rows],
+                        "payloads": [r["payload"] for r in out_rows],
+                        "headers": [r["headers"] for r in out_rows],
+                    },
+                )
+            await session.commit()
+            ok = len(inserted)
+
+        TXG_WEBHOOKS_TOTAL.labels(outcome="ok").inc(ok)
+        if duplicate:
+            TXG_WEBHOOKS_TOTAL.labels(outcome="duplicate").inc(duplicate)
+        return {"ok": ok, "duplicate": duplicate}
 
     @app.post("/transactions/{transaction_id}/refunds", response_model=RefundResponse)
     async def create_refund(
