@@ -248,3 +248,82 @@ def generate_dataset(
 def account_takeover_case(seed: int = 7, now: datetime = DEFAULT_NOW) -> list[SyntheticTransaction]:
     rng = random.Random(seed)
     return generate_account_takeover(rng, "acc-ato", "dev-acc-ato", "US", now)
+
+
+def _stamp_now(rows: list[SyntheticTransaction], now: datetime) -> list[SyntheticTransaction]:
+    """Rewrite created_at relative to real now while keeping intra-series gaps."""
+    if not rows:
+        return rows
+    base = min(r.transaction.created_at for r in rows)
+    out: list[SyntheticTransaction] = []
+    for row in rows:
+        delta = row.transaction.created_at - base
+        stamped = row.transaction.model_copy(update={"created_at": now + delta})
+        out.append(SyntheticTransaction(stamped, row.is_fraud, row.scenario))
+    return out
+
+
+STREAM_FRAUD_SERIES_MEAN = (9 + 1 + 6) / 3
+STREAM_LEGIT_SERIES_MEAN = 0.96 * 1 + 0.04 * 4.5
+
+
+def _series_probability(fraud_share: float) -> float:
+    """Probability of starting a fraud series so that fraud_share of emitted rows are fraud."""
+    legit = (1 - fraud_share) * STREAM_FRAUD_SERIES_MEAN
+    fraud = fraud_share * STREAM_LEGIT_SERIES_MEAN
+    return fraud / (fraud + legit) if fraud + legit > 0 else 0.0
+
+
+def generate_one(
+    rng: random.Random,
+    *,
+    fraud_rate: float,
+    accounts: list[str],
+    devices: dict[str, str],
+    countries: dict[str, str],
+    now: datetime,
+) -> list[SyntheticTransaction]:
+    """
+    Produce one transaction or a short fraud series for streaming loadgen.
+    Timestamps are anchored to ``now`` so e2e latency stays meaningful.
+    """
+    if not accounts:
+        raise ValueError("accounts must be non-empty")
+    account = rng.choice(accounts)
+    device = devices[account]
+    country = countries[account]
+
+    if rng.random() < _series_probability(fraud_rate):
+        scenario = rng.choice(
+            [
+                FraudScenario.CARD_TESTING,
+                FraudScenario.ACCOUNT_TAKEOVER,
+                FraudScenario.NIGHT_BURST,
+            ]
+        )
+        if scenario == FraudScenario.CARD_TESTING:
+            series = generate_card_testing(rng, account, device, now)
+        elif scenario == FraudScenario.ACCOUNT_TAKEOVER:
+            series = generate_account_takeover(rng, account, device, country, now)
+            # only emit the fraud spike for streaming (history is for train windows)
+            series = [r for r in series if r.is_fraud] or series[-1:]
+        else:
+            series = generate_night_burst(rng, account, device, now)
+        return _stamp_now(series, now)
+
+    if rng.random() < 0.04:
+        return _stamp_now(generate_shopping_spree(rng, account, device, country, now), now)
+
+    legit = generate_legit(rng, account, device, country, now)
+    stamped = legit.transaction.model_copy(update={"created_at": now})
+    return [SyntheticTransaction(stamped, False, FraudScenario.NONE)]
+
+
+def build_account_maps(
+    n_accounts: int,
+    rng: random.Random,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    accounts = [f"lg-{i:06d}" for i in range(n_accounts)]
+    devices = {a: f"dev-{a}" for a in accounts}
+    countries = {a: rng.choice(["US", "DE", "FR", "GB"]) for a in accounts}
+    return accounts, devices, countries

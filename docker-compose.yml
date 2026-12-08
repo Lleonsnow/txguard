@@ -368,6 +368,70 @@ services:
       retries: 12
       start_period: 20s
 
+  loadgen:
+    build: .
+    command: ["python", "-m", "txguard.services.loadgen"]
+    ports:
+      - "8002:8002"
+    environment:
+      TXG_SERVICE_NAME: loadgen
+      TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_REDIS_URL: redis://redis:6379/0
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: "0.01"
+      TXG_LOADGEN_HTTP_PORT: "8002"
+      TXG_LOADGEN_INGEST_URL: http://ingest-api:8000
+      TXG_LOADGEN_PROCESSES: "4"
+      TXG_LOADGEN_RPS: "100"
+      TXG_LOADGEN_FRAUD_RATE: "0.05"
+      TXG_LOADGEN_MODE: kafka
+      TXG_LOADGEN_ACCOUNTS: "100000"
+      TXG_LOG_LEVEL: INFO
+      PROMETHEUS_MULTIPROC_DIR: /tmp/txg_prom
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      ingest-api:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  ws-gateway:
+    build: .
+    command: ["python", "-m", "txguard.services.ws_gateway"]
+    ports:
+      - "8001:8001"
+    environment:
+      TXG_SERVICE_NAME: ws-gateway
+      TXG_REDIS_URL: redis://redis:6379/0
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_METRICS_PORT: "8001"
+      TXG_DASHBOARD_DIR: /app/dashboard
+      TXG_WS_HEARTBEAT_SECONDS: "15"
+      TXG_LOG_LEVEL: INFO
+    depends_on:
+      redis:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
 volumes:
   kafka_data:
   postgres_data:

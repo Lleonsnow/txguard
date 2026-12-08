@@ -21,6 +21,7 @@ COPY --from=builder --chown=1000:1000 /app/.venv /app/.venv
 COPY --from=builder --chown=1000:1000 /app/src /app/src
 COPY --chown=1000:1000 scripts ./scripts
 COPY --chown=1000:1000 migrations ./migrations
+COPY --chown=1000:1000 dashboard ./dashboard
 COPY --chown=1000:1000 alembic.ini pyproject.toml README.md ./
 
 ENV PATH="/app/.venv/bin:$PATH" \

@@ -67,3 +67,29 @@ TXG_DECISIONS_TOTAL = Counter(
     "Decisions made",
     ["decision"],
 )
+
+TXG_LOADGEN_TARGET_RPS = Gauge(
+    "txg_loadgen_target_rps",
+    "Loadgen target RPS per process",
+    ["mode", "process"],
+    multiprocess_mode="mostrecent",
+)
+
+TXG_LOADGEN_SENT_TOTAL = Counter(
+    "txg_loadgen_sent_total",
+    "Transactions sent by loadgen",
+    ["mode", "process"],
+)
+
+TXG_WS_DROPPED_TOTAL = Counter(
+    "txg_ws_dropped_total",
+    "WebSocket messages dropped for slow clients",
+    ["instance"],
+)
+
+TXG_WS_CONNECTIONS = Gauge(
+    "txg_ws_connections",
+    "Active WebSocket connections",
+    ["instance"],
+    multiprocess_mode="livesum",
+)

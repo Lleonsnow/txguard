@@ -11,12 +11,13 @@ class Settings(BaseSettings):
     service_name: str = "txguard"
     kafka_bootstrap: str = "kafka:9092"
     redis_url: str = "redis://redis:6379/0"
+    redis_max_connections: int = 64
     postgres_dsn: str = "postgresql+asyncpg://txguard:txguard@postgres:5432/txguard"
     otel_endpoint: str = "otel-collector:4317"
     trace_sample_ratio: float = 1.0
     metrics_port: int = 9100
     log_level: str = "INFO"
-    max_inflight: int = 64
+    max_inflight: int = 1024
     outbox_batch_size: int = 100
     outbox_poll_interval_ms: int = 200
     idempotency_ttl_seconds: int = 86_400
@@ -26,6 +27,16 @@ class Settings(BaseSettings):
     scoring_processes: int = Field(default_factory=lambda: os.cpu_count() or 2)
     models_dir: str = "models"
     model_path: str = "models/model-latest.joblib"
+    loadgen_processes: int = Field(default_factory=lambda: min(4, os.cpu_count() or 2))
+    loadgen_rps: float = 100.0
+    loadgen_fraud_rate: float = 0.05
+    loadgen_mode: str = "kafka"
+    loadgen_accounts: int = 100_000
+    loadgen_concurrency: int = 256
+    loadgen_ingest_url: str = "http://ingest-api:8000"
+    loadgen_http_port: int = 8002
+    ws_heartbeat_seconds: float = 15.0
+    dashboard_dir: str = "dashboard"
 
 
 @lru_cache

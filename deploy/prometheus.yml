@@ -64,6 +64,23 @@ scrape_configs:
       - target_label: service
         replacement: ledger-service
 
+  - job_name: loadgen
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["loadgen:8002"]
+        labels:
+          service: loadgen
+
+  - job_name: ws-gateway
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["ws-gateway"]
+        type: A
+        port: 8001
+    relabel_configs:
+      - target_label: service
+        replacement: ws-gateway
+
   - job_name: kafka-exporter
     static_configs:
       - targets: ["kafka-exporter:9308"]

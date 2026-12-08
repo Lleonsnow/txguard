@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import os
+import socket
 from datetime import UTC, datetime
 
 from aiokafka import ConsumerRecord
@@ -19,6 +23,7 @@ from txguard.domain.decision import decide
 from txguard.events.decision import Decision, DecisionMade
 from txguard.events.envelope import EventEnvelope
 from txguard.events.transaction import TransactionScored
+from txguard.services.decision_service.stats import StatsAggregator, stats_publisher
 
 log = get_logger(__name__)
 
@@ -28,10 +33,11 @@ GROUP_ID = "decision-service"
 EVENT_TYPE = "decision.made"
 
 _producer: KafkaProducer | None = None
+_stats: StatsAggregator | None = None
 
 
 async def handle_message(record: ConsumerRecord[bytes, bytes]) -> None:
-    assert _producer is not None
+    assert _producer is not None and _stats is not None
     try:
         raw = decode_json(record)
         envelope = EventEnvelope[TransactionScored].model_validate(raw)
@@ -47,6 +53,7 @@ async def handle_message(record: ConsumerRecord[bytes, bytes]) -> None:
     latency = max(0.0, (now - created).total_seconds())
     TXG_E2E_LATENCY_SECONDS.labels(decision=result.decision.value).observe(latency)
     TXG_DECISIONS_TOTAL.labels(decision=result.decision.value).inc()
+    await _stats.record(result.decision.value, latency)
 
     out = EventEnvelope[DecisionMade](
         event_id=new_uuid7(),
@@ -70,6 +77,20 @@ async def handle_message(record: ConsumerRecord[bytes, bytes]) -> None:
         value=out.model_dump(mode="json"),
         event_type=EVENT_TYPE,
     )
+
+    if result.decision in {Decision.REVIEW, Decision.DECLINE}:
+        channel = f"alerts.{result.decision.value}"
+        alert = {
+            "transaction_id": str(scored.transaction_id),
+            "account_id": scored.account_id,
+            "amount": str(scored.amount),
+            "score": result.score,
+            "decision": result.decision.value,
+            "reasons": result.reasons,
+            "created_at": scored.created_at.isoformat(),
+        }
+        await get_redis().publish(channel, json.dumps(alert))
+
     emit = log.debug if result.decision == Decision.APPROVE else log.info
     emit(
         "decision_made",
@@ -80,11 +101,16 @@ async def handle_message(record: ConsumerRecord[bytes, bytes]) -> None:
 
 
 async def run(settings: Settings) -> None:
-    global _producer
+    global _producer, _stats
     setup_logging(settings.service_name, settings.log_level, settings.otel_endpoint)
     setup_telemetry(settings.service_name, settings.otel_endpoint, settings.trace_sample_ratio)
     start_metrics_server(settings.metrics_port)
     await init_redis(settings)
+
+    _stats = StatsAggregator()
+    stop = asyncio.Event()
+    instance = os.environ.get("HOSTNAME") or socket.gethostname()
+    stats_task = asyncio.create_task(stats_publisher(get_redis(), _stats, stop, instance))
 
     _producer = KafkaProducer(
         bootstrap_servers=settings.kafka_bootstrap,
@@ -112,6 +138,10 @@ async def run(settings: Settings) -> None:
     try:
         await consumer.run()
     finally:
+        stop.set()
+        stats_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await stats_task
         await _producer.stop()
         await close_redis()
         shutdown_telemetry()
