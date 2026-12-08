@@ -1,4 +1,5 @@
 import os
+from decimal import Decimal
 from functools import lru_cache
 
 from pydantic import Field
@@ -40,6 +41,21 @@ class Settings(BaseSettings):
     loadgen_http_port: int = 8002
     ws_heartbeat_seconds: float = 15.0
     dashboard_dir: str = "dashboard"
+    psp_enabled: bool = True
+    psp_base_url: str = "http://psp-emulator:8003"
+    psp_webhook_url: str = "http://ingest-api:8000/webhooks/psp"
+    psp_webhook_secret: str = "txguard-psp-secret"
+    psp_fail_5xx_rate: float = 0.0
+    psp_timeout_rate: float = 0.0
+    psp_delay_ms: int = 0
+    psp_webhook_dup_rate: float = 0.0
+    psp_webhook_reorder_delay_ms: int = 0
+    psp_webhook_loss_rate: float = 0.0
+    psp_http_timeout_s: float = 5.0
+    limit_per_tx: Decimal = Decimal("1000000")
+    limit_daily: Decimal = Decimal("10000000")
+    reconcile_interval_seconds: int = 60
+    reconcile_grace_seconds: int = 30
 
 
 @lru_cache

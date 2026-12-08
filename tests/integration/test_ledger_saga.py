@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -14,13 +15,21 @@ from txguard.common.db import close_db, init_db
 from txguard.common.ids import new_uuid7
 from txguard.common.models import AccountRow, LedgerEntryRow
 from txguard.events.decision import Decision
+from txguard.services.ledger_service import worker as ledger_worker
 from txguard.services.ledger_service.saga import (
     INITIAL_BALANCE,
     HoldMissingError,
     apply_decision,
     apply_hold,
+    apply_psp_charge_succeeded,
 )
 from txguard.services.ledger_service.worker import _apply_batch, _Op
+
+_HOLD_KW = {
+    "default_per_tx": Decimal("1000000"),
+    "default_daily": Decimal("10000000"),
+    "day_start": datetime(2026, 1, 1, tzinfo=UTC),
+}
 
 
 @pytest.mark.asyncio
@@ -48,6 +57,7 @@ async def test_held_equals_review_amounts(
                 transaction_id=tx_id,
                 account_id=account_id,
                 amount=amount,
+                **_HOLD_KW,
             )
             await apply_decision(
                 session,
@@ -55,6 +65,7 @@ async def test_held_equals_review_amounts(
                 account_id=account_id,
                 amount=amount,
                 decision=decision,
+                psp_enabled=False,
             )
         await session.commit()
 
@@ -74,6 +85,7 @@ async def test_decision_before_hold_raises(
                 account_id="acc-x",
                 amount=Decimal("1.00"),
                 decision=Decision.APPROVE,
+                psp_enabled=False,
             )
 
 
@@ -84,8 +96,8 @@ async def test_decision_before_transaction_same_result(
     tx_id = new_uuid7()
     amount = Decimal("7.00")
     async with session_factory() as session:
-        _, hold_created = await apply_hold(
-            session, transaction_id=tx_id, account_id="acc-early", amount=amount
+        _, hold_created, _ = await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-early", amount=amount, **_HOLD_KW
         )
         await apply_decision(
             session,
@@ -93,9 +105,10 @@ async def test_decision_before_transaction_same_result(
             account_id="acc-early",
             amount=amount,
             decision=Decision.APPROVE,
+            psp_enabled=False,
         )
-        _, late_created = await apply_hold(
-            session, transaction_id=tx_id, account_id="acc-early", amount=amount
+        _, late_created, _ = await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-early", amount=amount, **_HOLD_KW
         )
         await session.commit()
 
@@ -110,11 +123,11 @@ async def test_decision_before_transaction_same_result(
 async def test_hold_idempotent(session_factory: async_sessionmaker[AsyncSession]) -> None:
     tx_id = new_uuid7()
     async with session_factory() as session:
-        _, created1 = await apply_hold(
-            session, transaction_id=tx_id, account_id="acc-1", amount=Decimal("5")
+        _, created1, _ = await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-1", amount=Decimal("5"), **_HOLD_KW
         )
-        _, created2 = await apply_hold(
-            session, transaction_id=tx_id, account_id="acc-1", amount=Decimal("5")
+        _, created2, _ = await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-1", amount=Decimal("5"), **_HOLD_KW
         )
         await session.commit()
         assert created1 is True
@@ -132,7 +145,11 @@ async def test_concurrent_holds_on_one_account_do_not_lose_updates(
     async def hold() -> None:
         async with session_factory() as session:
             await apply_hold(
-                session, transaction_id=new_uuid7(), account_id="acc-race", amount=Decimal("1")
+                session,
+                transaction_id=new_uuid7(),
+                account_id="acc-race",
+                amount=Decimal("1"),
+                **_HOLD_KW,
             )
             await session.commit()
 
@@ -149,6 +166,7 @@ async def test_batch_failure_isolated_to_bad_event(
     db_engine: AsyncEngine, postgres_dsn: str
 ) -> None:
     init_db(Settings(postgres_dsn=postgres_dsn))
+    ledger_worker._settings = Settings(postgres_dsn=postgres_dsn, psp_enabled=False)
     try:
         loop = asyncio.get_running_loop()
 
@@ -158,6 +176,8 @@ async def test_batch_failure_isolated_to_bad_event(
                 account_id=account_id,
                 amount=Decimal("3"),
                 decision=decision,
+                psp_event=None,
+                refund_id=None,
                 future=loop.create_future(),
                 span_context=INVALID_SPAN_CONTEXT,
             )
@@ -172,6 +192,7 @@ async def test_batch_failure_isolated_to_bad_event(
             await bad.future
     finally:
         await close_db()
+        ledger_worker._settings = None
 
 
 @pytest.mark.asyncio
@@ -181,13 +202,16 @@ async def test_conflicting_decision_does_not_settle_twice(
     tx_id = new_uuid7()
     amount = Decimal("9.00")
     async with session_factory() as session:
-        await apply_hold(session, transaction_id=tx_id, account_id="acc-twice", amount=amount)
+        await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-twice", amount=amount, **_HOLD_KW
+        )
         first = await apply_decision(
             session,
             transaction_id=tx_id,
             account_id="acc-twice",
             amount=amount,
             decision=Decision.APPROVE,
+            psp_enabled=False,
         )
         second = await apply_decision(
             session,
@@ -195,6 +219,7 @@ async def test_conflicting_decision_does_not_settle_twice(
             account_id="acc-twice",
             amount=amount,
             decision=Decision.DECLINE,
+            psp_enabled=False,
         )
         await session.commit()
 
@@ -202,3 +227,86 @@ async def test_conflicting_decision_does_not_settle_twice(
         assert account is not None
         assert first[0] == second[0] == "funds_captured"
         assert (account.held, account.balance) == (Decimal("0"), INITIAL_BALANCE - amount)
+
+
+@pytest.mark.asyncio
+async def test_limit_exceeded_blocks_hold(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tx_id = new_uuid7()
+    async with session_factory() as session:
+        _, created, limited = await apply_hold(
+            session,
+            transaction_id=tx_id,
+            account_id="acc-lim",
+            amount=Decimal("50"),
+            default_per_tx=Decimal("10"),
+            default_daily=Decimal("100"),
+            day_start=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        await session.commit()
+        assert created is False
+        assert limited is True
+
+
+@pytest.mark.asyncio
+async def test_psp_approve_requests_charge(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tx_id = new_uuid7()
+    amount = Decimal("12.00")
+    async with session_factory() as session:
+        await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-psp", amount=amount, **_HOLD_KW
+        )
+        kind, _ = await apply_decision(
+            session,
+            transaction_id=tx_id,
+            account_id="acc-psp",
+            amount=amount,
+            decision=Decision.APPROVE,
+            psp_enabled=True,
+        )
+        await session.commit()
+        assert kind == "charge_requested"
+        account = await session.get(AccountRow, "acc-psp")
+        assert account is not None
+        assert account.held == amount
+
+
+@pytest.mark.asyncio
+async def test_psp_decline_after_approve_keeps_hold_for_charge(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tx_id = new_uuid7()
+    amount = Decimal("15.00")
+    async with session_factory() as session:
+        await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-psp-dec", amount=amount, **_HOLD_KW
+        )
+        await apply_decision(
+            session,
+            transaction_id=tx_id,
+            account_id="acc-psp-dec",
+            amount=amount,
+            decision=Decision.APPROVE,
+            psp_enabled=True,
+        )
+        kind, _ = await apply_decision(
+            session,
+            transaction_id=tx_id,
+            account_id="acc-psp-dec",
+            amount=amount,
+            decision=Decision.DECLINE,
+            psp_enabled=True,
+        )
+        assert kind is None
+        kind, _ = await apply_psp_charge_succeeded(
+            session, transaction_id=tx_id, account_id="acc-psp-dec", amount=amount
+        )
+        await session.commit()
+        assert kind == "funds_captured"
+        account = await session.get(AccountRow, "acc-psp-dec")
+        assert account is not None
+        assert account.held == 0
+        assert account.balance == INITIAL_BALANCE - amount

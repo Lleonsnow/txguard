@@ -109,3 +109,26 @@ TXG_WS_CONNECTIONS = Gauge(
     ["instance"],
     multiprocess_mode="livesum",
 )
+
+TXG_RECONCILIATION_MISMATCHES = Gauge(
+    "txg_reconciliation_mismatches",
+    "Open reconciliation mismatches",
+    ["kind"],
+)
+
+TXG_RECONCILIATION_RUNS_TOTAL = Counter(
+    "txg_reconciliation_runs_total",
+    "Reconciliation runs completed",
+)
+
+TXG_PSP_REQUESTS_TOTAL = Counter(
+    "txg_psp_requests_total",
+    "PSP HTTP requests",
+    ["op", "outcome"],
+)
+
+TXG_WEBHOOKS_TOTAL = Counter(
+    "txg_webhooks_total",
+    "PSP webhooks received",
+    ["outcome"],
+)

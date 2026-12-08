@@ -19,6 +19,7 @@ TOPICS: list[tuple[str, int, int]] = [
     ("transactions.scored.v1", 12, MS_DAY),
     ("decisions.v1", 12, MS_WEEK),
     ("ledger.v1", 6, MS_WEEK),
+    ("payments.v1", 12, MS_WEEK),
 ]
 
 BASE_NAMES = [
@@ -27,6 +28,7 @@ BASE_NAMES = [
     "transactions.scored",
     "decisions",
     "ledger",
+    "payments",
 ]
 
 

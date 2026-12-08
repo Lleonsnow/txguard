@@ -31,3 +31,30 @@ class LedgerFundsReleased(BaseModel):
     account_id: str
     amount: Decimal
     balance_after: Decimal
+
+
+class LedgerChargeRequested(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: UUID
+    account_id: str
+    amount: Decimal
+
+
+class LedgerLimitExceeded(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: UUID
+    account_id: str
+    amount: Decimal
+    reason: str
+
+
+class LedgerFundsRefunded(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: UUID
+    account_id: str
+    refund_id: UUID
+    amount: Decimal
+    balance_after: Decimal

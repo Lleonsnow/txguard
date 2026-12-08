@@ -1,32 +1,47 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response
 from opentelemetry import propagate
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from txguard.common.config import Settings, get_settings
 from txguard.common.db import close_db, get_session_factory, init_db
 from txguard.common.ids import new_uuid7
 from txguard.common.logging import get_logger, setup_logging, shutdown_logging
-from txguard.common.models import OutboxRow, TransactionRow
+from txguard.common.metrics import TXG_WEBHOOKS_TOTAL
+from txguard.common.models import OutboxRow, PspEventRow, RefundRow, TransactionRow
 from txguard.common.telemetry import setup_telemetry, shutdown_telemetry
 from txguard.events.envelope import EventEnvelope
+from txguard.events.payments import (
+    PspChargeFailed,
+    PspChargeSucceeded,
+    PspRefundFailed,
+    PspRefundSucceeded,
+    RefundRequested,
+)
 from txguard.events.transaction import Channel, TransactionCreated
 
 log = get_logger(__name__)
 
 TOPIC = "transactions.v1"
 EVENT_TYPE = "transaction.created"
+PAY_TOPIC = "payments.v1"
+WEBHOOK_MAX_AGE = timedelta(minutes=5)
 
 
 class TransactionRequest(BaseModel):
@@ -58,6 +73,18 @@ class BatchTransactionRequest(BaseModel):
 
 class BatchTransactionResponse(BaseModel):
     items: list[TransactionResponse]
+
+
+class RefundRequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    amount: Decimal
+
+
+class RefundResponse(BaseModel):
+    refund_id: UUID
+    transaction_id: UUID
+    amount: Decimal
 
 
 def _build_envelope(
@@ -126,6 +153,27 @@ async def _persist(
     )
 
 
+def _verify_psp_signature(secret: str, body: bytes, signature: str | None) -> str | None:
+    if not signature:
+        return "bad_signature"
+    parts = dict(item.split("=", 1) for item in signature.split(",") if "=" in item)
+    ts_raw = parts.get("t")
+    v1 = parts.get("v1")
+    if not ts_raw or not v1:
+        return "bad_signature"
+    try:
+        ts = int(ts_raw)
+    except ValueError:
+        return "bad_signature"
+    now = int(datetime.now(UTC).timestamp())
+    if abs(now - ts) > int(WEBHOOK_MAX_AGE.total_seconds()):
+        return "stale"
+    expected = hmac.new(secret.encode(), f"{ts_raw}.".encode() + body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, v1):
+        return "bad_signature"
+    return None
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
 
@@ -190,6 +238,198 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await session.commit()
         log.debug("transactions_batch_accepted", count=len(responses))
         return BatchTransactionResponse(items=responses)
+
+    @app.post("/webhooks/psp")
+    async def psp_webhook(
+        request: Request,
+        x_psp_signature: str | None = Header(default=None, alias="X-PSP-Signature"),
+    ) -> dict[str, str]:
+        body = await request.body()
+        outcome = _verify_psp_signature(cfg.psp_webhook_secret, body, x_psp_signature)
+        if outcome is not None:
+            TXG_WEBHOOKS_TOTAL.labels(outcome=outcome).inc()
+            raise HTTPException(status_code=401, detail=outcome)
+
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            TXG_WEBHOOKS_TOTAL.labels(outcome="bad_signature").inc()
+            raise HTTPException(status_code=401, detail="bad_payload") from exc
+
+        event_type = str(data.get("event_type", ""))
+        provider_event_id = str(data.get("provider_event_id", ""))
+        if not provider_event_id:
+            TXG_WEBHOOKS_TOTAL.labels(outcome="bad_signature").inc()
+            raise HTTPException(status_code=401, detail="missing_provider_event_id")
+        payload_data = {k: v for k, v in data.items() if k != "event_type"}
+
+        try:
+            if event_type == "psp.charge_succeeded":
+                payload_model: (
+                    PspChargeSucceeded | PspChargeFailed | PspRefundSucceeded | PspRefundFailed
+                ) = PspChargeSucceeded.model_validate(payload_data)
+            elif event_type == "psp.charge_failed":
+                payload_model = PspChargeFailed.model_validate(payload_data)
+            elif event_type == "psp.refund_succeeded":
+                payload_model = PspRefundSucceeded.model_validate(payload_data)
+            elif event_type == "psp.refund_failed":
+                payload_model = PspRefundFailed.model_validate(payload_data)
+            else:
+                TXG_WEBHOOKS_TOTAL.labels(outcome="ok").inc()
+                return {"status": "ignored"}
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        envelope = EventEnvelope(
+            event_id=new_uuid7(),
+            event_type=event_type,
+            event_version=1,
+            occurred_at=datetime.now(UTC),
+            producer="psp-emulator",
+            payload=payload_model,
+        )
+        headers: dict[str, str] = {}
+        propagate.inject(headers)
+        headers["event-type"] = event_type
+        account_id = payload_model.account_id
+
+        factory = get_session_factory()
+        async with factory() as session:
+            try:
+                session.add(
+                    PspEventRow(
+                        provider_event_id=provider_event_id,
+                        event_type=event_type,
+                        payload=envelope.model_dump(mode="json"),
+                    )
+                )
+                session.add(
+                    OutboxRow(
+                        aggregate_id=account_id,
+                        topic=PAY_TOPIC,
+                        key=account_id,
+                        payload=envelope.model_dump(mode="json"),
+                        headers=headers,
+                    )
+                )
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                TXG_WEBHOOKS_TOTAL.labels(outcome="duplicate").inc()
+                return {"status": "duplicate"}
+
+        TXG_WEBHOOKS_TOTAL.labels(outcome="ok").inc()
+        return {"status": "ok"}
+
+    @app.post("/transactions/{transaction_id}/refunds", response_model=RefundResponse)
+    async def create_refund(
+        transaction_id: UUID,
+        body: RefundRequestBody,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> RefundResponse:
+        if not idempotency_key:
+            raise HTTPException(status_code=422, detail="Idempotency-Key required")
+        if body.amount <= 0:
+            raise HTTPException(status_code=422, detail="amount must be > 0")
+
+        factory = get_session_factory()
+        async with factory() as session:
+            existing = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT refund_id, amount, status FROM refunds"
+                            " WHERE idempotency_key = :key"
+                        ),
+                        {"key": idempotency_key},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if existing is not None:
+                return RefundResponse(
+                    refund_id=existing["refund_id"],
+                    transaction_id=transaction_id,
+                    amount=existing["amount"],
+                )
+
+            payment = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT account_id, status, captured, refunded FROM payments"
+                            " WHERE transaction_id = :transaction_id"
+                        ),
+                        {"transaction_id": transaction_id},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if payment is None:
+                raise HTTPException(status_code=409, detail="payment_not_found")
+
+            updated = await session.execute(
+                text(
+                    "UPDATE payments SET reserved = reserved + :amount, updated_at = now()"
+                    " WHERE transaction_id = :transaction_id"
+                    " AND status IN ('captured', 'partially_refunded')"
+                    " AND captured - refunded - reserved >= :amount"
+                    " RETURNING account_id"
+                ),
+                {"transaction_id": transaction_id, "amount": body.amount},
+            )
+            account_id = updated.scalar_one_or_none()
+            if account_id is None:
+                raise HTTPException(status_code=409, detail="refund_not_allowed")
+
+            refund_id = new_uuid7()
+            now = datetime.now(UTC)
+            payload = RefundRequested(
+                transaction_id=transaction_id,
+                account_id=account_id,
+                refund_id=refund_id,
+                amount=body.amount,
+                idempotency_key=idempotency_key,
+                occurred_at=now,
+            )
+            envelope: EventEnvelope[RefundRequested] = EventEnvelope(
+                event_id=new_uuid7(),
+                event_type="refund.requested",
+                event_version=1,
+                occurred_at=now,
+                producer=cfg.service_name,
+                payload=payload,
+            )
+            headers: dict[str, str] = {}
+            propagate.inject(headers)
+            headers["event-type"] = "refund.requested"
+            session.add(
+                RefundRow(
+                    refund_id=refund_id,
+                    transaction_id=transaction_id,
+                    amount=body.amount,
+                    status="pending",
+                    idempotency_key=idempotency_key,
+                )
+            )
+            session.add(
+                OutboxRow(
+                    aggregate_id=account_id,
+                    topic=PAY_TOPIC,
+                    key=account_id,
+                    payload=envelope.model_dump(mode="json"),
+                    headers=headers,
+                )
+            )
+            await session.commit()
+
+        return RefundResponse(
+            refund_id=refund_id,
+            transaction_id=transaction_id,
+            amount=body.amount,
+        )
 
     FastAPIInstrumentor.instrument_app(app)
     return app
