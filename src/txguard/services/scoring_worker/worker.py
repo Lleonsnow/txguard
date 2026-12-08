@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from aiokafka import ConsumerRecord
+from opentelemetry import trace
+from opentelemetry.trace import Link, NonRecordingSpan, SpanContext
 from pydantic import ValidationError
 from threadpoolctl import threadpool_limits
 
@@ -22,9 +24,15 @@ from txguard.common.metrics import (
     TXG_PROCESS_POOL_INFLIGHT,
     TXG_SCORING_BATCH_SECONDS,
     TXG_SCORING_BATCH_SIZE,
+    observe_with_trace,
 )
 from txguard.common.redis import close_redis, get_redis, init_redis
-from txguard.common.telemetry import setup_telemetry, shutdown_telemetry, start_metrics_server
+from txguard.common.telemetry import (
+    get_tracer,
+    setup_telemetry,
+    shutdown_telemetry,
+    start_metrics_server,
+)
 from txguard.common.topics import retry_topic
 from txguard.domain.features import feature_vector_to_array
 from txguard.domain.rules import evaluate_rules
@@ -44,6 +52,7 @@ EVENT_TYPE = "transaction.scored"
 class _BatchItem:
     envelope: EventEnvelope[TransactionEnriched]
     future: asyncio.Future[float]
+    span_context: SpanContext
 
 
 _producer: KafkaProducer | None = None
@@ -68,7 +77,13 @@ async def handle_message(record: ConsumerRecord[bytes, bytes]) -> None:
 
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[float] = loop.create_future()
-    await _queue.put(_BatchItem(envelope=envelope, future=fut))
+    await _queue.put(
+        _BatchItem(
+            envelope=envelope,
+            future=fut,
+            span_context=trace.get_current_span().get_span_context(),
+        )
+    )
     score = await fut
 
     tx = envelope.payload.transaction
@@ -105,18 +120,31 @@ async def _score(batch: list[_BatchItem], slots: asyncio.Semaphore) -> None:
     TXG_PROCESS_POOL_INFLIGHT.inc()
     loop = asyncio.get_running_loop()
     started = loop.time()
+    tracer = get_tracer("txguard.scoring")
+    sampled = [item.span_context for item in batch if item.span_context.trace_flags.sampled]
+    parent = trace.set_span_in_context(
+        NonRecordingSpan(sampled[0] if sampled else batch[0].span_context)
+    )
     try:
-        scores = await loop.run_in_executor(_pool, model_mod.score_feature_rows, rows)
-        for item, score in zip(batch, scores, strict=True):
-            if not item.future.done():
-                item.future.set_result(score)
-    except Exception as exc:
-        for item in batch:
-            if not item.future.done():
-                item.future.set_exception(exc)
+        with tracer.start_as_current_span(
+            "score_batch",
+            context=parent,
+            links=[Link(ctx) for ctx in sampled[1:]],
+        ) as span:
+            span.set_attribute("txg.batch_size", len(batch))
+            try:
+                scores = await loop.run_in_executor(_pool, model_mod.score_feature_rows, rows)
+                for item, score in zip(batch, scores, strict=True):
+                    if not item.future.done():
+                        item.future.set_result(score)
+            except Exception as exc:
+                for item in batch:
+                    if not item.future.done():
+                        item.future.set_exception(exc)
+            finally:
+                observe_with_trace(TXG_SCORING_BATCH_SECONDS, loop.time() - started)
     finally:
         TXG_PROCESS_POOL_INFLIGHT.dec()
-        TXG_SCORING_BATCH_SECONDS.observe(loop.time() - started)
         slots.release()
 
 

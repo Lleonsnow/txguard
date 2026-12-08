@@ -1,6 +1,22 @@
 from __future__ import annotations
 
+from opentelemetry import trace
 from prometheus_client import Counter, Gauge, Histogram
+
+
+def observe_with_trace(
+    histogram: Histogram,
+    value: float,
+    **labels: str,
+) -> None:
+    span = trace.get_current_span()
+    ctx = span.get_span_context()
+    metric = histogram.labels(**labels) if labels else histogram
+    if ctx.is_valid and span.is_recording():
+        metric.observe(value, exemplar={"trace_id": format(ctx.trace_id, "032x")})
+    else:
+        metric.observe(value)
+
 
 TXG_EVENTS_CONSUMED_TOTAL = Counter(
     "txg_events_consumed_total",

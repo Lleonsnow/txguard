@@ -15,7 +15,11 @@ from txguard.common.ids import new_uuid7
 from txguard.common.kafka.consumer import KafkaConsumer, PermanentError, decode_json
 from txguard.common.kafka.producer import KafkaProducer
 from txguard.common.logging import get_logger, setup_logging, shutdown_logging
-from txguard.common.metrics import TXG_DECISIONS_TOTAL, TXG_E2E_LATENCY_SECONDS
+from txguard.common.metrics import (
+    TXG_DECISIONS_TOTAL,
+    TXG_E2E_LATENCY_SECONDS,
+    observe_with_trace,
+)
 from txguard.common.redis import close_redis, get_redis, init_redis
 from txguard.common.telemetry import setup_telemetry, shutdown_telemetry, start_metrics_server
 from txguard.common.topics import retry_topic
@@ -51,7 +55,11 @@ async def handle_message(record: ConsumerRecord[bytes, bytes]) -> None:
     if created.tzinfo is None:
         created = created.replace(tzinfo=UTC)
     latency = max(0.0, (now - created).total_seconds())
-    TXG_E2E_LATENCY_SECONDS.labels(decision=result.decision.value).observe(latency)
+    observe_with_trace(
+        TXG_E2E_LATENCY_SECONDS,
+        latency,
+        decision=result.decision.value,
+    )
     TXG_DECISIONS_TOTAL.labels(decision=result.decision.value).inc()
     await _stats.record(result.decision.value, latency)
 

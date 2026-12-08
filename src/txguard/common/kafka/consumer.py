@@ -22,6 +22,7 @@ from txguard.common.metrics import (
     TXG_EVENTS_CONSUMED_TOTAL,
     TXG_INFLIGHT_TASKS,
     TXG_REBALANCES_TOTAL,
+    observe_with_trace,
 )
 from txguard.common.topics import dlq_topic, original_topic_from_retry, retry_topic
 
@@ -226,10 +227,12 @@ class KafkaConsumer:
                     topic=topic,
                     outcome=outcome,
                 ).inc()
-                TXG_EVENT_PROCESSING_SECONDS.labels(
+                observe_with_trace(
+                    TXG_EVENT_PROCESSING_SECONDS,
+                    time.perf_counter() - started,
                     service=self._service_name,
                     topic=topic,
-                ).observe(time.perf_counter() - started)
+                )
 
     async def _handle_with_retries(self, record: ConsumerRecord[bytes, bytes]) -> None:
         delay = 0.05

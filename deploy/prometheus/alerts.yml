@@ -1,0 +1,33 @@
+groups:
+  - name: txguard
+    rules:
+      - alert: TxgConsumerLagHigh
+        expr: sum by (consumergroup) (kafka_consumergroup_lag) > 10000
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer lag high for {{ $labels.consumergroup }}"
+          description: "Lag {{ $value }} > 10000 for 1m"
+
+      - alert: TxgDlqRate
+        expr: sum(rate(txg_events_consumed_total{outcome="dlq"}[1m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DLQ rate > 0"
+          description: "Messages are landing in DLQ (rate={{ $value }})"
+
+      - alert: TxgE2eP99High
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(txg_e2e_latency_seconds_bucket[5m]))
+          ) > 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "E2E p99 latency > 2s"
+          description: "e2e p99 is {{ $value }}s"

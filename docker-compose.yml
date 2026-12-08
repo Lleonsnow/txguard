@@ -143,6 +143,7 @@ services:
       - --enable-feature=exemplar-storage
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     ports:
       - "9090:9090"
@@ -163,6 +164,7 @@ services:
       GF_FEATURE_TOGGLES_ENABLE: traceqlEditor
     volumes:
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     depends_on:
       - prometheus
@@ -196,7 +198,7 @@ services:
       TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_LOG_LEVEL: INFO
     depends_on:
       kafka:
@@ -224,7 +226,7 @@ services:
       TXG_KAFKA_BOOTSTRAP: kafka:9092
       TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9101"
       TXG_LOG_LEVEL: INFO
     depends_on:
@@ -255,7 +257,7 @@ services:
       TXG_KAFKA_BOOTSTRAP: kafka:9092
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9102"
       TXG_LOG_LEVEL: INFO
     depends_on:
@@ -282,7 +284,7 @@ services:
       TXG_KAFKA_BOOTSTRAP: kafka:9092
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9103"
       TXG_LOG_LEVEL: INFO
       TXG_MODEL_PATH: models/model-latest.joblib
@@ -315,7 +317,7 @@ services:
       TXG_KAFKA_BOOTSTRAP: kafka:9092
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9104"
       TXG_LOG_LEVEL: INFO
     depends_on:
@@ -345,7 +347,7 @@ services:
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9105"
       TXG_LOG_LEVEL: INFO
     depends_on:
@@ -378,7 +380,7 @@ services:
       TXG_KAFKA_BOOTSTRAP: kafka:9092
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "0.01"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-0.01}
       TXG_LOADGEN_HTTP_PORT: "8002"
       TXG_LOADGEN_INGEST_URL: http://ingest-api:8000
       TXG_LOADGEN_PROCESSES: "4"
@@ -415,7 +417,7 @@ services:
       TXG_SERVICE_NAME: ws-gateway
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "8001"
       TXG_DASHBOARD_DIR: /app/dashboard
       TXG_WS_HEARTBEAT_SECONDS: "15"
