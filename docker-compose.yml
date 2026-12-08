@@ -274,6 +274,100 @@ services:
       retries: 12
       start_period: 20s
 
+  scoring-worker:
+    build: .
+    command: ["python", "-m", "txguard.services.scoring_worker"]
+    environment:
+      TXG_SERVICE_NAME: scoring-worker
+      TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_REDIS_URL: redis://redis:6379/0
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_METRICS_PORT: "9103"
+      TXG_LOG_LEVEL: INFO
+      TXG_MODEL_PATH: models/model-latest.joblib
+      TXG_MAX_INFLIGHT: "2048"
+    volumes:
+      - ./models:/app/models:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      feature-worker:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9103/metrics')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  decision-service:
+    build: .
+    command: ["python", "-m", "txguard.services.decision_service"]
+    environment:
+      TXG_SERVICE_NAME: decision-service
+      TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_REDIS_URL: redis://redis:6379/0
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_METRICS_PORT: "9104"
+      TXG_LOG_LEVEL: INFO
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      scoring-worker:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9104/metrics')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  ledger-service:
+    build: .
+    command: ["python", "-m", "txguard.services.ledger_service"]
+    environment:
+      TXG_SERVICE_NAME: ledger-service
+      TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_REDIS_URL: redis://redis:6379/0
+      TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_METRICS_PORT: "9105"
+      TXG_LOG_LEVEL: INFO
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9105/metrics')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
 volumes:
   kafka_data:
   postgres_data:

@@ -37,3 +37,33 @@ TXG_OUTBOX_PENDING = Gauge(
     "txg_outbox_pending",
     "Unpublished outbox rows",
 )
+
+TXG_SCORING_BATCH_SIZE = Histogram(
+    "txg_scoring_batch_size",
+    "Scoring batch size",
+    buckets=(1, 2, 4, 8, 16, 32, 64, 128, 256, 512),
+)
+
+TXG_SCORING_BATCH_SECONDS = Histogram(
+    "txg_scoring_batch_seconds",
+    "Scoring batch latency",
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
+)
+
+TXG_PROCESS_POOL_INFLIGHT = Gauge(
+    "txg_process_pool_inflight",
+    "In-flight process pool scoring batches",
+)
+
+TXG_E2E_LATENCY_SECONDS = Histogram(
+    "txg_e2e_latency_seconds",
+    "End-to-end latency from created_at to decision",
+    ["decision"],
+    buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0),
+)
+
+TXG_DECISIONS_TOTAL = Counter(
+    "txg_decisions_total",
+    "Decisions made",
+    ["decision"],
+)

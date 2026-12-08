@@ -161,7 +161,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with factory() as session:
             await _persist(session, envelope, payload)
             await session.commit()
-        log.info(
+        log.debug(
             "transaction_accepted",
             event_id=str(envelope.event_id),
             transaction_id=str(payload.transaction_id),
@@ -188,7 +188,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                 )
             await session.commit()
-        log.info("transactions_batch_accepted", count=len(responses))
+        log.debug("transactions_batch_accepted", count=len(responses))
         return BatchTransactionResponse(items=responses)
 
     FastAPIInstrumentor.instrument_app(app)

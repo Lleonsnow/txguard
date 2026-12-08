@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from redis.asyncio import Redis
+
+from txguard.domain.features import WindowSnapshot
+from txguard.events.transaction import TransactionCreated
+
+UPDATE_WINDOWS = """
+local tx_key = KEYS[1]
+local countries_key = KEYS[2]
+local devices_key = KEYS[3]
+local ts = tonumber(ARGV[1])
+local member = ARGV[2]
+local amount = tonumber(ARGV[3])
+local country = ARGV[4]
+local device = ARGV[5]
+local cutoff_1m = ts - 60
+local cutoff_1h = ts - 3600
+local cutoff_24h = ts - 86400
+local cutoff_30d = ts - 2592000
+
+-- snapshot before add
+local before_ts = '(' .. ARGV[1]
+local prior = redis.call('ZRANGEBYSCORE', tx_key, cutoff_24h, before_ts, 'WITHSCORES')
+local tx_count_1m = 0
+local tx_count_1h = 0
+local amount_sum_1h = 0.0
+local amount_sum_24h = 0.0
+local tx_count_24h = 0
+local last_ts = nil
+for i = 1, #prior, 2 do
+  local m = prior[i]
+  local score = tonumber(prior[i + 1])
+  local sep = string.find(m, ':')
+  local amt = 0.0
+  if sep then
+    amt = tonumber(string.sub(m, sep + 1)) or 0.0
+  end
+  if score >= cutoff_1m then tx_count_1m = tx_count_1m + 1 end
+  if score >= cutoff_1h then
+    tx_count_1h = tx_count_1h + 1
+    amount_sum_1h = amount_sum_1h + amt
+  end
+  amount_sum_24h = amount_sum_24h + amt
+  tx_count_24h = tx_count_24h + 1
+  if last_ts == nil or score > last_ts then last_ts = score end
+end
+
+local countries = redis.call('ZRANGEBYSCORE', countries_key, cutoff_24h, before_ts)
+local devices = redis.call('ZRANGEBYSCORE', devices_key, cutoff_24h, before_ts)
+local device_seen = redis.call('ZSCORE', devices_key, device)
+local is_new_device = 1
+if device_seen then is_new_device = 0 end
+
+local country_set = {}
+for _, c in ipairs(countries) do country_set[c] = true end
+country_set[country] = true
+local country_count = 0
+for _ in pairs(country_set) do country_count = country_count + 1 end
+
+local device_set = {}
+for _, d in ipairs(devices) do device_set[d] = true end
+device_set[device] = true
+local device_count = 0
+for _ in pairs(device_set) do device_count = device_count + 1 end
+
+-- update
+redis.call('ZADD', tx_key, ts, member)
+redis.call('ZREMRANGEBYSCORE', tx_key, '-inf', cutoff_24h)
+redis.call('EXPIRE', tx_key, 86400)
+
+redis.call('ZADD', countries_key, 'GT', ts, country)
+redis.call('ZREMRANGEBYSCORE', countries_key, '-inf', cutoff_24h)
+redis.call('EXPIRE', countries_key, 86400)
+
+redis.call('ZADD', devices_key, 'GT', ts, device)
+redis.call('ZREMRANGEBYSCORE', devices_key, '-inf', cutoff_30d)
+redis.call('EXPIRE', devices_key, 2592000)
+
+local seconds_since = -1
+if last_ts then seconds_since = ts - last_ts end
+
+return {
+  tx_count_1m,
+  tx_count_1h,
+  tostring(amount_sum_1h),
+  tostring(amount_sum_24h),
+  tx_count_24h,
+  country_count,
+  device_count,
+  tostring(seconds_since),
+  is_new_device
+}
+"""
+
+
+@dataclass(frozen=True)
+class RedisWindowResult:
+    snapshot: WindowSnapshot
+
+
+async def update_windows(redis: Redis, tx: TransactionCreated) -> WindowSnapshot:
+    ts = tx.created_at.timestamp()
+    amount = float(tx.amount)
+    member = f"{tx.transaction_id}:{amount}"
+    account = tx.account_id
+    result = await redis.eval(
+        UPDATE_WINDOWS,
+        3,
+        f"feat:{account}:tx",
+        f"feat:{account}:countries",
+        f"feat:{account}:devices",
+        str(ts),
+        member,
+        str(amount),
+        tx.country,
+        tx.device_id,
+    )
+    seconds_raw = float(result[7])
+    return WindowSnapshot(
+        tx_count_1m=int(result[0]),
+        tx_count_1h=int(result[1]),
+        amount_sum_1h=float(result[2]),
+        amount_sum_24h=float(result[3]),
+        tx_count_24h=int(result[4]),
+        distinct_countries_24h=int(result[5]),
+        distinct_devices_24h=int(result[6]),
+        seconds_since_last_tx=None if seconds_raw < 0 else seconds_raw,
+        is_new_device=bool(int(result[8])),
+    )

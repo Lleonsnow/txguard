@@ -1,5 +1,7 @@
+import os
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +21,11 @@ class Settings(BaseSettings):
     outbox_poll_interval_ms: int = 200
     idempotency_ttl_seconds: int = 86_400
     consumer_shutdown_timeout_s: float = 25.0
+    scoring_batch_size: int = 256
+    scoring_batch_ms: int = 20
+    scoring_processes: int = Field(default_factory=lambda: os.cpu_count() or 2)
+    models_dir: str = "models"
+    model_path: str = "models/model-latest.joblib"
 
 
 @lru_cache

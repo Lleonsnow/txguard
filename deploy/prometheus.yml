@@ -34,6 +34,36 @@ scrape_configs:
       - target_label: service
         replacement: outbox-relay
 
+  - job_name: scoring-worker
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["scoring-worker"]
+        type: A
+        port: 9103
+    relabel_configs:
+      - target_label: service
+        replacement: scoring-worker
+
+  - job_name: decision-service
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["decision-service"]
+        type: A
+        port: 9104
+    relabel_configs:
+      - target_label: service
+        replacement: decision-service
+
+  - job_name: ledger-service
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["ledger-service"]
+        type: A
+        port: 9105
+    relabel_configs:
+      - target_label: service
+        replacement: ledger-service
+
   - job_name: kafka-exporter
     static_configs:
       - targets: ["kafka-exporter:9308"]
