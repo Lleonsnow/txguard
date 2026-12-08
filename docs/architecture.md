@@ -42,7 +42,7 @@
 | feature-worker | `services.feature_worker` | asyncio, параллельно по ключам, последовательно внутри ключа | `transactions.v1` | `transactions.enriched.v1` | 9102 |
 | scoring-worker | `services.scoring_worker` | asyncio + `ProcessPoolExecutor` (батчи) | `transactions.enriched.v1` | `transactions.scored.v1` | 9103 |
 | decision-service | `services.decision_service` | asyncio | `transactions.scored.v1` | `decisions.v1`, PubSub `alerts.*`, `stats.tick` | 9104 |
-| ledger-service | `services.ledger_service` | asyncio | `transactions.v1`, `decisions.v1` | Postgres (ledger), `ledger.v1` | 9105 |
+| ledger-service | `services.ledger_service` | asyncio, микробатч: до 200 событий в одной транзакции БД, до 4 батчей одновременно | `transactions.v1`, `decisions.v1` | Postgres (ledger), `ledger.v1` | 9105 |
 | ws-gateway | `services.ws_gateway` | asyncio, 1 подписка PubSub → fan-out на WS-клиенты через очередь на клиента (1000 кадров, при переполнении кадр отбрасывается, `txg_ws_dropped_total`) | PubSub | WebSocket `/ws`, статика `dashboard/` | 8001 |
 | loadgen | `services.loadgen` | `multiprocessing` (N процессов) × asyncio: token bucket + `TXG_LOADGEN_CONCURRENCY` параллельных отправителей на процесс | PubSub `loadgen.control` | HTTP ingest-api или `transactions.v1` | 8002 (control API + metrics) |
 
@@ -98,7 +98,9 @@ payload: <схема события>
 `FeatureVector` (рассчитывается в `domain/features.py`, тот же код используется при обучении; совпадение Redis-окон с обучающими проверяет `tests/integration/test_feature_windows.py`; все окна, включая `seconds_since_last_tx`, ограничены 24 часами):
 `tx_count_1m, tx_count_1h, amount_sum_1h, amount_avg_24h, amount_ratio_to_avg, distinct_countries_24h, distinct_devices_24h, seconds_since_last_tx, is_new_device, is_night, mcc_risk, channel`.
 
-Saga в ledger-service: `transaction.created` → hold. Затем `decision.made` approve → capture, decline → release (компенсация), review → hold остаётся. Если `decision.made` пришёл раньше hold, событие откладывается: ждёт hold или уходит в retry-топик.
+Saga в ledger-service: `transaction.created` → hold. Затем `decision.made` approve → capture, decline → release (компенсация), review → hold остаётся. Транзакция и решение приходят из разных топиков, порядок между ними не гарантирован: если `decision.made` пришёл раньше hold, ledger ставит hold сам в той же транзакции БД, а поздний `transaction.created` становится no-op (UNIQUE). Ждать hold через retry нельзя: под нагрузкой это петля, где отставание по `transactions.v1` порождает retry, а retry увеличивает отставание.
+
+Каждая операция ledger — один атомарный SQL (`INSERT … ON CONFLICT` + `UPDATE accounts`), без `SELECT FOR UPDATE`. События копятся в батч и коммитятся одной транзакцией: при коммите на каждое событие потолок задаёт fsync WAL (~1400 коммитов/с), и масштабирование не помогает. Внутри батча события сортируются по счёту (единый порядок блокировок между инстансами); если батч упал, события применяются по одному, и ошибка достаётся только виновному.
 
 ## 5. Redis
 
@@ -147,17 +149,17 @@ Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
 
 `fraud_rate` означает долю строк-фрода в потоке, а не долю серий.
 
-Потолок конвейера (замер на 16 ядрах, всё в одном compose): Python-консьюмер обрабатывает около 1000 сообщений/с на процесс, а транзакция проходит пять консьюмеров (feature, scoring, decision и дважды ledger). Один инстанс каждого сервиса держит около 1000 tx/s с e2e p99 0.17 с. Масштабирование поднимает потолок до ~2000–2500 решений/с, дальше упирается в CPU хоста. Цифры выше этого показывают рост lag, а не обработку.
+Потолок конвейера (замер на 16 ядрах, всё в одном compose): Python-консьюмер обрабатывает около 1000 сообщений/с на процесс, а транзакция проходит пять консьюмеров (feature, scoring, decision и дважды ledger). Один инстанс feature/scoring/decision держит около 1000 tx/s с e2e p99 0.17 с; ledger обрабатывает ~1160 сообщений/с, то есть ~580 tx/s (два события на транзакцию). С масштабированием полный конвейер вместе с ledger держит ~900–1000 tx/s, дальше упирается в CPU хоста; без ledger — до ~2000–2500 решений/с. Цифры выше этого показывают рост lag, а не обработку.
 
-Сценарий демонстрации: поднять RPS выше ~1000 → feature-worker и ledger-service первыми упираются в CPU → в Grafana растёт consumer lag → `make scale s=feature-worker n=4` (и следующих по цепочке) → rebalance (пауза, всплеск) → throughput растёт, lag уходит.
+Сценарий демонстрации (проверен на 900 RPS): поднять RPS → ledger-service первым упирается в CPU → в Grafana растёт consumer lag → `make scale s=ledger-service n=3` и `make scale s=feature-worker n=2` → rebalance (пауза, всплеск) → throughput ledger растёт примерно вдвое, lag уходит за ~4 минуты.
 
 ## 9. Наблюдаемость
 
 Трейсинг (OpenTelemetry SDK, OTLP gRPC → `otel-collector:4317`):
 - автоинструментация FastAPI, asyncpg/SQLAlchemy, redis;
 - для Kafka своя обёртка в `common/kafka`: span `publish <topic>` (kind=PRODUCER) с инъекцией `traceparent` в заголовки; span `process <topic>` (kind=CONSUMER), родитель берётся из заголовков. Атрибуты `messaging.*` по semconv;
-- скоринг в пуле процессов: span `score_batch` в родительском процессе, внутри пула трейсинг не ведётся;
-- семплирование: `parentbased_traceidratio`, `TXG_TRACE_SAMPLE_RATIO` (по умолчанию 1.0, на высокой нагрузке 0.01).
+- батчи: spans `score_batch` (scoring, внутри пула трейсинг не ведётся) и `ledger_batch` — дочерние к первому семплированному сообщению батча, на остальные ставятся links. Без родителя они стали бы отдельными корневыми трейсами на каждый батч;
+- семплирование: `parentbased_traceidratio`, `TXG_TRACE_SAMPLE_RATIO` (по умолчанию 1.0, на высокой нагрузке 0.01; одна переменная для всего compose: `TXG_TRACE_SAMPLE_RATIO=0.01 make up`). В режиме kafka решение принимает loadgen как корень трейса. Замер на 600 RPS: 1.0 против 0.01 стоит +15% CPU воркеров, +20% loadgen и e2e p99 0.12 против 0.07 с.
 
 Метрики (`prometheus_client`; exemplars с `trace_id` на гистограммах):
 
@@ -184,7 +186,7 @@ Consumer lag снимает `kafka-exporter` (`kafka_consumergroup_lag`).
 Логи: structlog пишет JSON в stdout и одновременно шлёт запись по OTLP (`common/logging.py`) → OTel Collector → Loki (`/otlp`). Поля события (`trace_id, span_id, event_id, topic, partition, offset`) попадают в structured metadata, индексируется только метка `service_name`. Из лога в трейс ведёт derived field по `trace_id`, из трейса в логи ведёт `tracesToLogsV2` с запросом `{service_name=…} | trace_id=…`.
 
 Дашборды Grafana (provisioning из `deploy/grafana/`):
-1. **Overview**: target vs actual RPS, throughput по сервисам, e2e p50/p95/p99, решения в секунду, consumer lag по группам, rebalances.
+1. **Overview**: target vs actual RPS, throughput по сервисам, e2e p50/p95/p99 (с exemplars → Tempo), решения в секунду, consumer lag по группам, rebalances, CPU на инстанс (кто упёрся в ядро), число инстансов по сервисам.
 2. **Workers**: inflight, размер и время батча скоринга, загрузка пула, retry/DLQ.
 3. **Infra**: Kafka (exporter), Redis, Postgres (опционально exporters).
 
