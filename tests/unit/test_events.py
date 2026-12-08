@@ -41,3 +41,8 @@ def test_feature_vector_defaults() -> None:
     features = FeatureVector()
     assert features.tx_count_1m == 0
     assert features.channel == "ecom"
+
+
+def test_ci_must_fail() -> None:
+    import os
+    assert False
