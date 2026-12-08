@@ -77,6 +77,16 @@ services:
   postgres:
     restart: unless-stopped
     image: postgres:16-alpine
+    command:
+      [
+        "postgres",
+        "-c",
+        "max_connections=500",
+        "-c",
+        "shared_buffers=512MB",
+        "-c",
+        "effective_cache_size=2GB",
+      ]
     ports:
       - "5433:5432"
     environment:
@@ -212,6 +222,8 @@ services:
       TXG_OTEL_ENDPOINT: otel-collector:4317
       TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_PSP_WEBHOOK_SECRET: ${TXG_PSP_WEBHOOK_SECRET:-txguard-psp-secret}
+      TXG_DB_POOL_SIZE: "12"
+      TXG_DB_MAX_OVERFLOW: "12"
       TXG_LOG_LEVEL: INFO
     depends_on:
       kafka:
@@ -308,6 +320,8 @@ services:
       TXG_LOG_LEVEL: INFO
       TXG_MODEL_PATH: models/model-latest.joblib
       TXG_MAX_INFLIGHT: "2048"
+      TXG_SCORING_PROCESSES: "8"
+      OMP_NUM_THREADS: "1"
     volumes:
       - ./models:/app/models:ro
     depends_on:
@@ -373,6 +387,8 @@ services:
       TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9105"
       TXG_PSP_ENABLED: ${TXG_PSP_ENABLED:-true}
+      TXG_DB_POOL_SIZE: "10"
+      TXG_DB_MAX_OVERFLOW: "10"
       TXG_LIMIT_PER_TX: ${TXG_LIMIT_PER_TX:-1000000}
       TXG_LIMIT_DAILY: ${TXG_LIMIT_DAILY:-10000000}
       TXG_LOG_LEVEL: INFO
@@ -396,15 +412,25 @@ services:
       retries: 12
       start_period: 20s
 
+  psp-lb:
+    restart: unless-stopped
+    image: nginx:1.27-alpine
+    ports:
+      - "8003:8003"
+    volumes:
+      - ./deploy/psp-nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - psp-emulator
+
   psp-emulator:
     restart: unless-stopped
     init: true
     build: .
     command: ["python", "-m", "txguard.services.psp_emulator"]
-    ports:
-      - "8003:8003"
     environment:
       TXG_SERVICE_NAME: psp-emulator
+      TXG_REDIS_URL: redis://redis:6379/0
+      TXG_REDIS_MAX_CONNECTIONS: "64"
       TXG_OTEL_ENDPOINT: otel-collector:4317
       TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_PSP_WEBHOOK_URL: http://ingest-api:8000/webhooks/psp
@@ -415,8 +441,12 @@ services:
       TXG_PSP_WEBHOOK_DUP_RATE: ${TXG_PSP_WEBHOOK_DUP_RATE:-0}
       TXG_PSP_WEBHOOK_REORDER_DELAY_MS: ${TXG_PSP_WEBHOOK_REORDER_DELAY_MS:-0}
       TXG_PSP_WEBHOOK_LOSS_RATE: ${TXG_PSP_WEBHOOK_LOSS_RATE:-0}
+      TXG_PSP_DECLINE_RATE: ${TXG_PSP_DECLINE_RATE:-0}
+      TXG_PSP_HTTP_TIMEOUT_S: ${TXG_PSP_HTTP_TIMEOUT_S:-1}
       TXG_LOG_LEVEL: INFO
     depends_on:
+      redis:
+        condition: service_healthy
       ingest-api:
         condition: service_started
       otel-collector:
@@ -442,8 +472,10 @@ services:
       TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9106"
       TXG_PSP_BASE_URL: http://psp-emulator:8003
-      TXG_PSP_HTTP_TIMEOUT_S: "5"
+      TXG_PSP_HTTP_TIMEOUT_S: "1"
       TXG_LOG_LEVEL: INFO
+      TXG_DB_POOL_SIZE: "10"
+      TXG_DB_MAX_OVERFLOW: "20"
     depends_on:
       kafka:
         condition: service_healthy
@@ -508,7 +540,7 @@ services:
       TXG_KAFKA_BOOTSTRAP: kafka:9092
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
-      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-0.01}
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_LOADGEN_HTTP_PORT: "8002"
       TXG_LOADGEN_INGEST_URL: http://ingest-api:8000
       TXG_LOADGEN_PROCESSES: "4"
