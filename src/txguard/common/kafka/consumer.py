@@ -32,6 +32,7 @@ MessageHandler = Callable[[ConsumerRecord[bytes, bytes]], Awaitable[None]]
 
 IN_PROCESS_RETRIES = 3
 MAX_ATTEMPT = 5
+RETRY_BACKOFF_S = 1.0
 
 
 class PermanentError(Exception):
@@ -118,8 +119,6 @@ class KafkaConsumer:
         try:
             while not self._stop.is_set():
                 batch = await self._consumer.getmany(timeout_ms=500, max_records=50)
-                if not batch:
-                    continue
                 for _tp, records in batch.items():
                     for record in records:
                         await self._schedule(record)
@@ -166,6 +165,10 @@ class KafkaConsumer:
 
     async def _process_record(self, record: ConsumerRecord[bytes, bytes]) -> None:
         carrier = _headers_to_dict(record)
+        if (not_before := carrier.get("x-not-before")) is not None:
+            delay = float(not_before) - time.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
         ctx = propagate.extract(carrier)
         topic = record.topic
         started = time.perf_counter()
@@ -269,6 +272,7 @@ class KafkaConsumer:
                 headers=headers,
             )
         else:
+            headers["x-not-before"] = str(time.time() + RETRY_BACKOFF_S * 2 ** (attempt - 1))
             dest = record.topic if record.topic.endswith(".retry.v1") else retry_topic(record.topic)
             await self._producer.send(
                 dest,

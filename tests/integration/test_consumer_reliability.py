@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from aiokafka import AIOKafkaConsumer, ConsumerRecord
+from aiokafka.admin import AIOKafkaAdminClient
 from redis.asyncio import Redis
 
 from txguard.common.ids import new_uuid7
@@ -277,3 +278,41 @@ async def test_kill_after_processing_before_commit_no_double_effect(
     await producer.stop()
 
     assert effects.count(str(event_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_offsets_committed_when_topic_goes_idle(
+    prepared_kafka: str,
+    redis_client: Redis,
+) -> None:
+    processed = asyncio.Event()
+
+    async def slow_handler(record: ConsumerRecord[bytes, bytes]) -> None:
+        await asyncio.sleep(1.0)
+        processed.set()
+
+    producer = KafkaProducer(prepared_kafka, "idle-producer", service_name="test")
+    await producer.start()
+    group = f"idle-{uuid4().hex[:8]}"
+    consumer = _consumer(prepared_kafka, group, "idle-1", slow_handler, redis_client, producer)
+    await consumer.start()
+    run = asyncio.create_task(consumer.run())
+    await producer.send(
+        "transactions.v1",
+        key="acc-idle",
+        value=_envelope(event_id=new_uuid7(), account_id="acc-idle"),
+        event_type="transaction.created",
+    )
+    await asyncio.wait_for(processed.wait(), timeout=20)
+    await asyncio.sleep(1.5)
+
+    admin = AIOKafkaAdminClient(bootstrap_servers=prepared_kafka)
+    await admin.start()
+    try:
+        committed = await admin.list_consumer_group_offsets(group)
+    finally:
+        await admin.close()
+    await _hard_kill(run, consumer)
+    await producer.stop()
+
+    assert any(meta.offset > 0 for meta in committed.values())
