@@ -35,10 +35,12 @@ class KafkaProducer:
         bootstrap_servers: str,
         client_id: str,
         service_name: str | None = None,
+        max_batch_size: int = 262_144,
     ) -> None:
         self._bootstrap_servers = bootstrap_servers
         self._client_id = client_id
         self._service_name = service_name or client_id
+        self._max_batch_size = max_batch_size
         self._producer: AIOKafkaProducer | None = None
 
     async def start(self) -> None:
@@ -48,6 +50,7 @@ class KafkaProducer:
             acks="all",
             enable_idempotence=True,
             linger_ms=5,
+            max_batch_size=self._max_batch_size,
             compression_type="lz4",
             value_serializer=_serialize_value,
             key_serializer=_serialize_key,

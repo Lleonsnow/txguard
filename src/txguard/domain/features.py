@@ -30,34 +30,48 @@ class InMemoryWindows:
     tx: dict[str, list[tuple[float, str, float]]] = field(default_factory=dict)
     countries: dict[str, list[tuple[float, str]]] = field(default_factory=dict)
     devices: dict[str, list[tuple[float, str]]] = field(default_factory=dict)
+    buckets: dict[str, dict[int, tuple[int, float]]] = field(default_factory=dict)
+    last_ts: dict[str, float] = field(default_factory=dict)
 
     def snapshot_and_update(self, tx: TransactionCreated) -> WindowSnapshot:
         account = tx.account_id
         ts = tx.created_at.timestamp()
         amount = float(tx.amount)
         tx_id = str(tx.transaction_id)
+        hour = int(ts // 3600)
 
         txs = self.tx.setdefault(account, [])
         countries = self.countries.setdefault(account, [])
         devices = self.devices.setdefault(account, [])
+        buckets = self.buckets.setdefault(account, {})
 
         cutoff_1m = ts - 60
         cutoff_1h = ts - 3600
         cutoff_24h = ts - 86400
 
-        prior = [e for e in txs if cutoff_24h <= e[0] < ts]
-        seconds_since = (ts - prior[-1][0]) if prior else None
+        prior_1h = [e for e in txs if cutoff_1h <= e[0] < ts]
+        seconds_since = None
+        last = self.last_ts.get(account)
+        if last is not None and 0 <= ts - last <= 86400:
+            seconds_since = ts - last
         known_devices = {d for t, d in devices if t < ts}
         is_new = tx.device_id not in known_devices
         countries_24h = {c for t, c in countries if cutoff_24h <= t < ts}
         devices_24h = {d for t, d in devices if cutoff_24h <= t < ts}
 
+        amount_sum_24h = 0.0
+        tx_count_24h = 0
+        for h in range(hour - 23, hour + 1):
+            cnt, sm = buckets.get(h, (0, 0.0))
+            tx_count_24h += cnt
+            amount_sum_24h += sm
+
         snap = WindowSnapshot(
-            tx_count_1m=sum(1 for t, _, _ in prior if t >= cutoff_1m),
-            tx_count_1h=sum(1 for t, _, _ in prior if t >= cutoff_1h),
-            amount_sum_1h=sum(a for t, _, a in prior if t >= cutoff_1h),
-            amount_sum_24h=sum(a for t, _, a in prior if t >= cutoff_24h),
-            tx_count_24h=sum(1 for t, _, _ in prior if t >= cutoff_24h),
+            tx_count_1m=sum(1 for t, _, _ in prior_1h if t >= cutoff_1m),
+            tx_count_1h=len(prior_1h),
+            amount_sum_1h=sum(a for _, _, a in prior_1h),
+            amount_sum_24h=amount_sum_24h,
+            tx_count_24h=tx_count_24h,
             distinct_countries_24h=len(countries_24h | {tx.country}),
             distinct_devices_24h=len(devices_24h | {tx.device_id}),
             seconds_since_last_tx=seconds_since,
@@ -67,7 +81,13 @@ class InMemoryWindows:
         txs.append((ts, f"{tx_id}:{amount}", amount))
         countries.append((ts, tx.country))
         devices.append((ts, tx.device_id))
-        self.tx[account] = [(t, m, a) for t, m, a in txs if t >= cutoff_24h]
+        cnt, sm = buckets.get(hour, (0, 0.0))
+        buckets[hour] = (cnt + 1, sm + amount)
+        self.last_ts[account] = max(ts, self.last_ts.get(account, ts))
+        for h in list(buckets):
+            if h < hour - 24:
+                del buckets[h]
+        self.tx[account] = [(t, m, a) for t, m, a in txs if t >= cutoff_1h]
         self.countries[account] = [(t, c) for t, c in countries if t >= cutoff_24h]
         self.devices[account] = [(t, d) for t, d in devices if t >= ts - 30 * 86400]
         return snap
