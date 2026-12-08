@@ -4,13 +4,23 @@ import asyncio
 from decimal import Decimal
 
 import pytest
+from opentelemetry.trace import INVALID_SPAN_CONTEXT
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from txguard.common.config import Settings
+from txguard.common.db import close_db, init_db
 from txguard.common.ids import new_uuid7
 from txguard.common.models import AccountRow, LedgerEntryRow
 from txguard.events.decision import Decision
-from txguard.services.ledger_service.saga import HoldMissingError, apply_decision, apply_hold
+from txguard.services.ledger_service.saga import (
+    INITIAL_BALANCE,
+    HoldMissingError,
+    apply_decision,
+    apply_hold,
+)
+from txguard.services.ledger_service.worker import _apply_batch, _Op
 
 
 @pytest.mark.asyncio
@@ -68,6 +78,35 @@ async def test_decision_before_hold_raises(
 
 
 @pytest.mark.asyncio
+async def test_decision_before_transaction_same_result(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tx_id = new_uuid7()
+    amount = Decimal("7.00")
+    async with session_factory() as session:
+        _, hold_created = await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-early", amount=amount
+        )
+        await apply_decision(
+            session,
+            transaction_id=tx_id,
+            account_id="acc-early",
+            amount=amount,
+            decision=Decision.APPROVE,
+        )
+        _, late_created = await apply_hold(
+            session, transaction_id=tx_id, account_id="acc-early", amount=amount
+        )
+        await session.commit()
+
+        account = await session.get(AccountRow, "acc-early")
+        assert account is not None
+        assert (hold_created, late_created) == (True, False)
+        assert account.held == Decimal("0")
+        assert account.balance == INITIAL_BALANCE - amount
+
+
+@pytest.mark.asyncio
 async def test_hold_idempotent(session_factory: async_sessionmaker[AsyncSession]) -> None:
     tx_id = new_uuid7()
     async with session_factory() as session:
@@ -103,3 +142,33 @@ async def test_concurrent_holds_on_one_account_do_not_lose_updates(
         account = await session.get(AccountRow, "acc-race")
         assert account is not None
         assert account.held == Decimal("20")
+
+
+@pytest.mark.asyncio
+async def test_batch_failure_isolated_to_bad_event(
+    db_engine: AsyncEngine, postgres_dsn: str
+) -> None:
+    init_db(Settings(postgres_dsn=postgres_dsn))
+    try:
+        loop = asyncio.get_running_loop()
+
+        def op(account_id: str, decision: Decision | None) -> _Op:
+            return _Op(
+                transaction_id=new_uuid7(),
+                account_id=account_id,
+                amount=Decimal("3"),
+                decision=decision,
+                future=loop.create_future(),
+                span_context=INVALID_SPAN_CONTEXT,
+            )
+
+        good = [op("acc-b1", None), op("acc-b2", Decision.APPROVE), op("acc-b3", Decision.DECLINE)]
+        bad = op("x" * 200, None)
+        await _apply_batch([*good, bad], asyncio.Semaphore(0))
+
+        kinds = [(await o.future).kind for o in good]
+        assert kinds == [None, "funds_captured", "funds_released"]
+        with pytest.raises(DBAPIError):
+            await bad.future
+    finally:
+        await close_db()
