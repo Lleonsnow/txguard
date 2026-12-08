@@ -1,0 +1,202 @@
+# Архитектура txguard
+
+## 1. Поток данных
+
+```
+ dashboard (ползунок RPS / fraud rate / режим)
+     │ POST /config
+     ▼
+ loadgen-control ──HSET + PUBLISH loadgen.control──► Redis ──► loadgen процессы ×N
+                                                                 │
+                         режим http ┌────────────────────────────┤ режим kafka
+                                    ▼                            │
+                    ingest-api (FastAPI)                         │
+                       │ одна транзакция БД                       │
+                       ▼                                         │
+              Postgres: transactions + outbox                    │
+                       │ outbox-relay                            │
+                       ▼                                         ▼
+              ┌──────────── Kafka: transactions.v1 (key=account_id, 12 партиций) ─┐
+              ▼                                                                   ▼
+        feature-worker ── окна в Redis ──► transactions.enriched.v1         ledger-service
+                                                │                        (hold средств)
+                                                ▼                              ▲
+                                       scoring-worker ×N                       │
+                              (батч → ProcessPoolExecutor → sklearn)           │
+                                                │                              │
+                                                ▼ transactions.scored.v1       │
+                                       decision-service ──► decisions.v1 ──────┘
+                                                │                     (capture / release = компенсация)
+                                                ▼ PUBLISH alerts.* / stats.tick
+                                        Redis PubSub
+                                                ▼
+                                        ws-gateway ×N ──WebSocket──► dashboard
+```
+
+## 2. Сервисы
+
+| Сервис | Модуль | Модель конкурентности | Вход | Выход | Порт |
+|---|---|---|---|---|---|
+| ingest-api | `services.ingest_api` | asyncio (uvicorn) | HTTP | Postgres (tx + outbox) | 8000 |
+| outbox-relay | `services.outbox_relay` | asyncio, `SELECT … FOR UPDATE SKIP LOCKED` батчами | outbox | `transactions.v1` | 9101 (metrics) |
+| feature-worker | `services.feature_worker` | asyncio, параллельно по ключам, последовательно внутри ключа | `transactions.v1` | `transactions.enriched.v1` | 9102 |
+| scoring-worker | `services.scoring_worker` | asyncio + `ProcessPoolExecutor` (батчи) | `transactions.enriched.v1` | `transactions.scored.v1` | 9103 |
+| decision-service | `services.decision_service` | asyncio | `transactions.scored.v1` | `decisions.v1`, PubSub `alerts.*`, `stats.tick` | 9104 |
+| ledger-service | `services.ledger_service` | asyncio | `transactions.v1`, `decisions.v1` | Postgres (ledger), `ledger.v1` | 9105 |
+| ws-gateway | `services.ws_gateway` | asyncio, 1 подписка PubSub → fan-out на WS-клиенты | PubSub | WebSocket `/ws`, статика `dashboard/` | 8001 |
+| loadgen | `services.loadgen` | `multiprocessing` (N процессов) × asyncio + token bucket | PubSub `loadgen.control` | HTTP ingest-api или `transactions.v1` | 8002 (control API + metrics) |
+
+Метрики каждого сервиса: `/metrics` на указанном порту. У HTTP-сервисов это тот же порт.
+
+## 3. Kafka
+
+| Топик | Партиции | Ключ | Retention | Продюсер | Consumer groups |
+|---|---|---|---|---|---|
+| `transactions.v1` | 12 | account_id | 24h | outbox-relay, loadgen(kafka) | `feature-worker`, `ledger-service` |
+| `transactions.enriched.v1` | 12 | account_id | 24h | feature-worker | `scoring-worker` |
+| `transactions.scored.v1` | 12 | account_id | 24h | scoring-worker | `decision-service` |
+| `decisions.v1` | 12 | account_id | 7d | decision-service | `ledger-service` |
+| `ledger.v1` | 6 | account_id | 7d | ledger-service | — (для аудита и replay) |
+| `<topic>.retry.v1` | 3 | исходный | 24h | базовый consumer | та же группа |
+| `<topic>.dlq.v1` | 1 | исходный | 14d | базовый consumer | — (разбор вручную) |
+
+Семантика доставки:
+- Продюсер: `acks=all`, `enable_idempotence=True`, `linger_ms=5`, сжатие `lz4`.
+- Консьюмер: `enable_auto_commit=False`. Offset коммитится после успешной обработки (at-least-once). Дубли отсекает идемпотентность (раздел 5).
+- Retry: при временной ошибке до 3 попыток в процессе с экспоненциальной паузой. Если не помогло, событие уходит в `.retry.v1` с заголовком `x-attempt`, после `x-attempt>=5` в `.dlq.v1` с заголовками `x-error`, `x-original-topic`. Невалидное событие (не прошло схему) сразу идёт в DLQ.
+- Rebalance: `ConsumerRebalanceListener`. В `on_partitions_revoked` дождаться задач по отзываемым партициям и закоммитить их offset. Метрика `txg_rebalances_total`.
+- Graceful shutdown по SIGTERM: перестать брать новые сообщения, дождаться in-flight задач (таймаут 25 с), закоммитить, закрыть продюсер.
+
+### Что такое rebalance
+Это не балансировщик нагрузки. Партиции топика распределяются между инстансами одной consumer group. Когда инстанс добавляется (`make scale`), падает или долго не отвечает (`max.poll.interval.ms`), Kafka перераспределяет партиции. Во время rebalance (eager-протокол в aiokafka) группа ненадолго останавливается, и lag растёт. В Grafana это видно так: всплеск lag, затем рост throughput после добавления инстансов.
+
+## 4. События
+
+Общий envelope, JSON (Pydantic v2):
+
+```
+event_id: UUIDv7
+event_type: str          # "transaction.created"
+event_version: int       # 1
+occurred_at: datetime    # UTC
+producer: str            # имя сервиса
+payload: <схема события>
+```
+
+Заголовки Kafka: `traceparent`, `tracestate`, `event-type`, `x-attempt` (опционально).
+
+| event_type | Топик | Payload |
+|---|---|---|
+| `transaction.created` | transactions.v1 | `transaction_id, account_id, merchant_id, mcc, amount: Decimal, currency, country, device_id, ip, channel (card_present/ecom/p2p), created_at` |
+| `transaction.enriched` | transactions.enriched.v1 | `transaction` (как выше) + `features: FeatureVector` |
+| `transaction.scored` | transactions.scored.v1 | `transaction_id, account_id, amount, created_at, score: float, model_version, rules_hit: list[str], features` |
+| `decision.made` | decisions.v1 | `transaction_id, account_id, amount, decision (approve/review/decline), reasons: list[str], score, created_at` |
+| `ledger.funds_held` / `ledger.funds_captured` / `ledger.funds_released` | ledger.v1 | `transaction_id, account_id, amount, balance_after` |
+
+`FeatureVector` (рассчитывается в `domain/features.py`, тот же код используется при обучении):
+`tx_count_1m, tx_count_1h, amount_sum_1h, amount_avg_24h, amount_ratio_to_avg, distinct_countries_24h, distinct_devices_24h, seconds_since_last_tx, is_new_device, is_night, mcc_risk, channel`.
+
+Saga в ledger-service: `transaction.created` → hold. Затем `decision.made` approve → capture, decline → release (компенсация), review → hold остаётся. Если `decision.made` пришёл раньше hold, событие откладывается: ждёт hold или уходит в retry-топик.
+
+## 5. Redis
+
+| Ключ / канал | Тип | Назначение | TTL |
+|---|---|---|---|
+| `feat:{account_id}:tx` | ZSET (score=ts, member=`tx_id:amount`) | скользящие окна count/sum | 24h |
+| `feat:{account_id}:countries` | ZSET (member=country) | distinct countries 24h | 24h |
+| `feat:{account_id}:devices` | ZSET (member=device_id) | distinct devices / new device | 30d |
+| `idem:{group}:{event_id}` | STRING (`SET NX EX`) | идемпотентность консьюмеров | 24h |
+| `loadgen:config` | HASH | текущие `rps, fraud_rate, mode, accounts` | — |
+| `loadgen.control` | PubSub канал | изменение конфига рассылается всем процессам loadgen | — |
+| `alerts.decline`, `alerts.review` | PubSub каналы | алерты в дашборд | — |
+| `stats.tick` | PubSub канал | агрегаты раз в секунду от decision-service | — |
+
+Обновление окон признаков: Lua-скрипт или `MULTI` (ZADD + ZREMRANGEBYSCORE + ZCOUNT + EXPIRE) за один round-trip.
+
+Почему здесь Redis PubSub, а не Kafka: алерты и управление loadgen нужны «здесь и сейчас» всем подписчикам, хранить и перечитывать их не требуется, задержка важнее гарантий. Всё, что должно переживать сбой, идёт через Kafka.
+
+## 6. Postgres
+
+- `transactions` (PK `transaction_id`): сырая транзакция.
+- `outbox` (`id bigserial, aggregate_id, topic, key, payload jsonb, headers jsonb, created_at, published_at null`). Индекс по `published_at IS NULL`.
+- `accounts` (`account_id, balance, held`), `ledger_entries` (`id, transaction_id, account_id, kind, amount, created_at`, UNIQUE `(transaction_id, kind)`). Уникальный индекс обеспечивает идемпотентность ledger.
+
+## 7. ML
+
+- `domain/synthetic.py`: генератор транзакций с параметрами `fraud_rate` и сценариями фрода (card testing: серия мелких сумм; account takeover: новое устройство и страна плюс крупная сумма; ночная серия). Его используют и loadgen, и обучение.
+- `ml/train.py`: генерирует N транзакций, считает признаки тем же `domain/features.py` (in-memory окна), обучает `HistGradientBoostingClassifier`, пишет `models/model-<version>.joblib` и `models/metrics.json` (ROC-AUC, PR-AUC).
+- scoring-worker: копит батч до `TXG_SCORING_BATCH_SIZE=256` или `TXG_SCORING_BATCH_MS=20` мс и отдаёт его в `loop.run_in_executor(pool, score_batch, features)`. Пул: `TXG_SCORING_PROCESSES` (по умолчанию `os.cpu_count()`), модель загружается в `initializer`. Правила (`domain/rules.py`) применяются там же.
+- Пороги решения (`domain/decision.py`): `score >= 0.9` → decline, `>= 0.6` → review, иначе approve. Сработавшее жёсткое правило (`hard`) означает decline независимо от score.
+
+## 8. Управление нагрузкой (ползунок)
+
+Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
+- ползунок RPS, логарифмическая шкала 100 → 100 000;
+- ползунок fraud rate 0–20 %;
+- переключатель режима `http` / `kafka`;
+- живые счётчики из `stats.tick` (approve/review/decline в секунду, e2e p99), лента алертов;
+- ссылки и iframe на дашборды Grafana.
+
+Цепочка: `POST :8002/config {rps, fraud_rate, mode}` → `HSET loadgen:config` + `PUBLISH loadgen.control` → каждый из N процессов loadgen ставит себе лимит `rps / N` в token bucket. При старте процесс читает `HGETALL loadgen:config`.
+
+Режимы:
+- `http`: полный путь через ingest-api, Postgres и outbox. Реалистичный потолок на ноутбуке около 2–10k RPS (зависит от железа). Дальше растёт латентность ingest.
+- `kafka`: loadgen пишет `transaction.created` прямо в `transactions.v1`, минуя HTTP и БД. Позволяет нагрузить конвейер до 100k событий/с.
+
+Сценарий демонстрации: поднять RPS → scoring-worker упирается в CPU → в Grafana растёт consumer lag → `make scale s=scoring-worker n=4` → rebalance (пауза, всплеск) → throughput растёт, lag уходит.
+
+## 9. Наблюдаемость
+
+Трейсинг (OpenTelemetry SDK, OTLP gRPC → `otel-collector:4317`):
+- автоинструментация FastAPI, asyncpg/SQLAlchemy, redis;
+- для Kafka своя обёртка в `common/kafka`: span `publish <topic>` (kind=PRODUCER) с инъекцией `traceparent` в заголовки; span `process <topic>` (kind=CONSUMER), родитель берётся из заголовков. Атрибуты `messaging.*` по semconv;
+- скоринг в пуле процессов: span `score_batch` в родительском процессе, внутри пула трейсинг не ведётся;
+- семплирование: `parentbased_traceidratio`, `TXG_TRACE_SAMPLE_RATIO` (по умолчанию 1.0, на высокой нагрузке 0.01).
+
+Метрики (`prometheus_client`; exemplars с `trace_id` на гистограммах):
+
+| Метрика | Тип | Лейблы |
+|---|---|---|
+| `txg_events_consumed_total` | counter | service, topic, outcome (ok/retry/dlq/duplicate) |
+| `txg_events_produced_total` | counter | service, topic |
+| `txg_event_processing_seconds` | histogram | service, topic |
+| `txg_e2e_latency_seconds` | histogram | decision (от `created_at` до решения) |
+| `txg_decisions_total` | counter | decision |
+| `txg_scoring_batch_size` | histogram | — |
+| `txg_scoring_batch_seconds` | histogram | — |
+| `txg_process_pool_inflight` | gauge | — |
+| `txg_inflight_tasks` | gauge | service |
+| `txg_rebalances_total` | counter | service, group |
+| `txg_outbox_pending` | gauge | — |
+| `txg_loadgen_target_rps` / `txg_loadgen_sent_total` | gauge / counter | mode, process |
+| `txg_ws_connections` | gauge | instance |
+| `http_*` | стандартные метрики FastAPI-инструментации | — |
+
+Consumer lag снимает `kafka-exporter` (`kafka_consumergroup_lag`).
+
+Логи: structlog пишет JSON в stdout и одновременно шлёт запись по OTLP (`common/logging.py`) → OTel Collector → Loki (`/otlp`). Поля события (`trace_id, span_id, event_id, topic, partition, offset`) попадают в structured metadata, индексируется только метка `service_name`. Из лога в трейс ведёт derived field по `trace_id`, из трейса в логи ведёт `tracesToLogsV2` с запросом `{service_name=…} | trace_id=…`.
+
+Дашборды Grafana (provisioning из `deploy/grafana/`):
+1. **Overview**: target vs actual RPS, throughput по сервисам, e2e p50/p95/p99, решения в секунду, consumer lag по группам, rebalances.
+2. **Workers**: inflight, размер и время батча скоринга, загрузка пула, retry/DLQ.
+3. **Infra**: Kafka (exporter), Redis, Postgres (опционально exporters).
+
+Алерты (Prometheus rules, для демонстрации): lag > 10k в течение 1 мин, DLQ rate > 0, e2e p99 > 2 s.
+
+## 10. Порты (хост)
+
+| Компонент | Порт |
+|---|---|
+| ingest-api | 8000 |
+| ws-gateway + dashboard | 8001 |
+| loadgen control | 8002 |
+| Kafka (external) | 29092 |
+| Kafka UI (kafbat/kafka-ui) | 8085 |
+| kafka-exporter | 9308 |
+| Postgres | 5433 |
+| Redis | 6380 |
+| Grafana | 3000 |
+| Prometheus | 9090 |
+| Tempo | 3200 |
+| Loki | 3100 |
+| OTel Collector | 4317 (gRPC), 4318 (HTTP) |
