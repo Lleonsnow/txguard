@@ -175,6 +175,16 @@ services:
       retries: 10
       start_period: 15s
 
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   ingest-api:
     build: .
     command: ["python", "-m", "txguard.services.ingest_api"]
@@ -183,6 +193,8 @@ services:
     environment:
       TXG_SERVICE_NAME: ingest-api
       TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
+      TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
       TXG_TRACE_SAMPLE_RATIO: "1.0"
       TXG_LOG_LEVEL: INFO
@@ -191,10 +203,45 @@ services:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       otel-collector:
         condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  outbox-relay:
+    build: .
+    command: ["python", "-m", "txguard.services.outbox_relay"]
+    environment:
+      TXG_SERVICE_NAME: outbox-relay
+      TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: "1.0"
+      TXG_METRICS_PORT: "9101"
+      TXG_LOG_LEVEL: INFO
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      ingest-api:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics')"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -206,6 +253,7 @@ services:
     environment:
       TXG_SERVICE_NAME: feature-worker
       TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
       TXG_TRACE_SAMPLE_RATIO: "1.0"
       TXG_METRICS_PORT: "9102"
@@ -215,6 +263,8 @@ services:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
       otel-collector:
         condition: service_started
     healthcheck:
