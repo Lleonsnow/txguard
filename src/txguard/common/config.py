@@ -1,0 +1,21 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="TXG_", env_file=".env", extra="ignore")
+
+    service_name: str = "txguard"
+    kafka_bootstrap: str = "kafka:9092"
+    redis_url: str = "redis://redis:6379/0"
+    postgres_dsn: str = "postgresql+asyncpg://txguard:txguard@postgres:5432/txguard"
+    otel_endpoint: str = "otel-collector:4317"
+    trace_sample_ratio: float = 1.0
+    metrics_port: int = 9100
+    log_level: str = "INFO"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
