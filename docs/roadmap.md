@@ -39,18 +39,18 @@
 - [x] при остановке relay события копятся в outbox и уходят после рестарта
 
 ## Этап 2. Признаки, ML, скоринг, решения, ledger
-- [ ] `domain/synthetic.py` со сценариями фрода, `domain/features.py`, `domain/rules.py`, `domain/decision.py` (чистые функции, unit-тесты)
-- [ ] `ml/train.py` + `make train`; `models/metrics.json` с ROC-AUC и PR-AUC
-- [ ] feature-worker: окна в Redis одним round-trip
-- [ ] scoring-worker: микробатчи, `ProcessPoolExecutor` с загрузкой модели в initializer, метрики батчей и пула
-- [ ] decision-service: пороги, `decisions.v1`, `txg_e2e_latency_seconds`
-- [ ] ledger-service: saga hold → capture/release, идемпотентность через UNIQUE
-- [ ] бенчмарк `scripts/bench_scoring.py`: inline в loop / ThreadPool / ProcessPool, результаты в README
+- [x] `domain/synthetic.py` со сценариями фрода, `domain/features.py`, `domain/rules.py`, `domain/decision.py` (чистые функции, unit-тесты)
+- [x] `ml/train.py` + `make train`; `models/metrics.json` с ROC-AUC и PR-AUC
+- [x] feature-worker: окна в Redis одним round-trip
+- [x] scoring-worker: микробатчи, `ProcessPoolExecutor` с загрузкой модели в initializer, метрики батчей и пула
+- [x] decision-service: пороги, `decisions.v1`, `txg_e2e_latency_seconds`
+- [x] ledger-service: saga hold → capture/release, идемпотентность через UNIQUE
+- [x] бенчмарк `scripts/bench_scoring.py`: inline в loop / ThreadPool / ProcessPool, результаты в README
 
 Приёмка:
-- [ ] PR-AUC модели на отложенной выборке не ниже 0.8
-- [ ] сценарий account takeover из synthetic стабильно получает decline или review
-- [ ] сумма `held` по счетам равна сумме транзакций в статусе review
+- [x] PR-AUC модели на отложенной выборке не ниже 0.8
+- [x] сценарий account takeover из synthetic стабильно получает decline или review
+- [x] сумма `held` по счетам равна сумме транзакций в статусе review
 
 ## Этап 3. Realtime и управление нагрузкой
 - [ ] loadgen: N процессов (`multiprocessing`) × asyncio, token bucket, режимы `http`/`kafka`, control API `POST/GET /config`, подписка на `loadgen.control`

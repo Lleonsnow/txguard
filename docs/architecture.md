@@ -64,7 +64,7 @@
 - Продюсер: `acks=all`, `enable_idempotence=True`, `linger_ms=5`, сжатие `lz4`.
 - Консьюмер: `enable_auto_commit=False`. Offset коммитится после успешной обработки (at-least-once), по партиции только непрерывный префикс завершённых offset'ов, потому что обработка параллельна по ключам.
 - Идемпотентность: перед обработкой проверяется `idem:{group}:{event_id}`, ключ ставится **только после** успеха. Ставить его до обработки нельзя: kill -9 посреди обработки превратит событие в «дубль» и оно потеряется. Падение между handler и `SET` даёт повторную обработку, поэтому побочные эффекты должны быть идемпотентны сами (UNIQUE в ledger).
-- Retry: при временной ошибке до 3 попыток в процессе с экспоненциальной паузой. Если не помогло, событие уходит в `.retry.v1` с заголовком `x-attempt`, после `x-attempt>=5` в `.dlq.v1` с заголовками `x-error`, `x-original-topic`. Невалидное событие (не прошло схему) сразу идёт в DLQ.
+- Retry: при временной ошибке до 3 попыток в процессе с экспоненциальной паузой. Если не помогло, событие уходит в `.retry.v1` с заголовками `x-attempt` и `x-not-before` (пауза 1, 2, 4, 8 с: консьюмер ждёт до этого момента, прежде чем обработать), после `x-attempt>=5` в `.dlq.v1` с заголовками `x-error`, `x-original-topic`. Невалидное событие (не прошло схему) сразу идёт в DLQ.
 - Rebalance: `ConsumerRebalanceListener`. В `on_partitions_revoked` дождаться задач по отзываемым партициям и закоммитить их offset. Метрика `txg_rebalances_total`.
 - Graceful shutdown по SIGTERM: перестать брать новые сообщения, дождаться in-flight задач (таймаут 25 с), закоммитить, закрыть продюсер.
 
@@ -94,7 +94,7 @@ payload: <схема события>
 | `decision.made` | decisions.v1 | `transaction_id, account_id, amount, decision (approve/review/decline), reasons: list[str], score, created_at` |
 | `ledger.funds_held` / `ledger.funds_captured` / `ledger.funds_released` | ledger.v1 | `transaction_id, account_id, amount, balance_after` |
 
-`FeatureVector` (рассчитывается в `domain/features.py`, тот же код используется при обучении):
+`FeatureVector` (рассчитывается в `domain/features.py`, тот же код используется при обучении; совпадение Redis-окон с обучающими проверяет `tests/integration/test_feature_windows.py`; все окна, включая `seconds_since_last_tx`, ограничены 24 часами):
 `tx_count_1m, tx_count_1h, amount_sum_1h, amount_avg_24h, amount_ratio_to_avg, distinct_countries_24h, distinct_devices_24h, seconds_since_last_tx, is_new_device, is_night, mcc_risk, channel`.
 
 Saga в ledger-service: `transaction.created` → hold. Затем `decision.made` approve → capture, decline → release (компенсация), review → hold остаётся. Если `decision.made` пришёл раньше hold, событие откладывается: ждёт hold или уходит в retry-топик.
@@ -126,8 +126,8 @@ Saga в ledger-service: `transaction.created` → hold. Затем `decision.mad
 
 - `domain/synthetic.py`: генератор транзакций с параметрами `fraud_rate` и сценариями фрода (card testing: серия мелких сумм; account takeover: новое устройство и страна плюс крупная сумма; ночная серия). Его используют и loadgen, и обучение.
 - `ml/train.py`: генерирует N транзакций, считает признаки тем же `domain/features.py` (in-memory окна), обучает `HistGradientBoostingClassifier`, пишет `models/model-<version>.joblib` и `models/metrics.json` (ROC-AUC, PR-AUC).
-- scoring-worker: копит батч до `TXG_SCORING_BATCH_SIZE=256` или `TXG_SCORING_BATCH_MS=20` мс и отдаёт его в `loop.run_in_executor(pool, score_batch, features)`. Пул: `TXG_SCORING_PROCESSES` (по умолчанию `os.cpu_count()`), модель загружается в `initializer`. Правила (`domain/rules.py`) применяются там же.
-- Пороги решения (`domain/decision.py`): `score >= 0.9` → decline, `>= 0.6` → review, иначе approve. Сработавшее жёсткое правило (`hard`) означает decline независимо от score.
+- scoring-worker: копит батч до `TXG_SCORING_BATCH_SIZE=256` или `TXG_SCORING_BATCH_MS=20` мс и отдаёт в пул только векторы признаков (`score_feature_rows`); в полёте до `TXG_SCORING_PROCESSES` батчей одновременно (по умолчанию `os.cpu_count()`). Модель загружается в `initializer` с `OMP_NUM_THREADS=1`. Правила (`domain/rules.py`) дешёвые и считаются в основном процессе. `TXG_MAX_INFLIGHT` у scoring-worker должен быть больше размера батча, иначе батч не наберётся.
+- Пороги решения (`domain/decision.py`): `score >= 0.9` → decline, `>= 0.6` → review, иначе approve. Сработавшее жёсткое правило (`hard`) означает decline независимо от score. Два и более мягких правила (`soft`) повышают approve до review.
 
 ## 8. Управление нагрузкой (ползунок)
 
