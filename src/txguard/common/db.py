@@ -18,7 +18,12 @@ _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 def init_db(settings: Settings) -> async_sessionmaker[AsyncSession]:
     global _engine, _session_factory
-    _engine = create_async_engine(settings.postgres_dsn, pool_pre_ping=True)
+    _engine = create_async_engine(
+        settings.postgres_dsn,
+        pool_pre_ping=True,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+    )
     _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
     return _session_factory
 

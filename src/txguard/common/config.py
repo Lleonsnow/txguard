@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     redis_socket_connect_timeout: float = 5.0
     redis_health_check_interval: int = 30
     postgres_dsn: str = "postgresql+asyncpg://txguard:txguard@postgres:5432/txguard"
+    db_pool_size: int = 5
+    db_max_overflow: int = 15
     otel_endpoint: str = "otel-collector:4317"
     trace_sample_ratio: float = 1.0
     metrics_port: int = 9100
@@ -51,11 +53,15 @@ class Settings(BaseSettings):
     psp_webhook_dup_rate: float = 0.0
     psp_webhook_reorder_delay_ms: int = 0
     psp_webhook_loss_rate: float = 0.0
-    psp_http_timeout_s: float = 5.0
+    psp_decline_rate: float = 0.0
+    psp_http_timeout_s: float = 1.0
     limit_per_tx: Decimal = Decimal("1000000")
     limit_daily: Decimal = Decimal("10000000")
     reconcile_interval_seconds: int = 60
     reconcile_grace_seconds: int = 30
+    reconcile_lookback_seconds: int = 300
+    reconcile_stuck_seconds: int = 300
+    reconcile_http_timeout_s: float = 30.0
 
 
 @lru_cache

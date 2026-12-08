@@ -31,6 +31,8 @@ GROUP_ID = "payments-service"
 
 _http: httpx.AsyncClient | None = None
 _settings: Settings | None = None
+_psp_sem: asyncio.Semaphore | None = None
+_PSP_CONCURRENCY = 128
 
 
 def _base_topic(topic: str) -> str:
@@ -84,17 +86,18 @@ async def handle_message(record: ConsumerRecord[bytes, bytes]) -> None:
 
 
 async def _charge(transaction_id: UUID, account_id: str, amount: Decimal) -> None:
-    assert _http is not None and _settings is not None
+    assert _http is not None and _settings is not None and _psp_sem is not None
     try:
-        resp = await _http.post(
-            f"{_settings.psp_base_url.rstrip('/')}/charges",
-            json={
-                "transaction_id": str(transaction_id),
-                "account_id": account_id,
-                "amount": str(amount),
-            },
-            headers={"Idempotency-Key": str(transaction_id)},
-        )
+        async with _psp_sem:
+            resp = await _http.post(
+                f"{_settings.psp_base_url.rstrip('/')}/charges",
+                json={
+                    "transaction_id": str(transaction_id),
+                    "account_id": account_id,
+                    "amount": str(amount),
+                },
+                headers={"Idempotency-Key": str(transaction_id)},
+            )
     except httpx.TimeoutException as exc:
         TXG_PSP_REQUESTS_TOTAL.labels(op="charge", outcome="timeout").inc()
         raise InfrastructureError("psp_timeout") from exc
@@ -113,18 +116,19 @@ async def _charge(transaction_id: UUID, account_id: str, amount: Decimal) -> Non
 
 
 async def _refund(payload: RefundRequested) -> None:
-    assert _http is not None and _settings is not None
+    assert _http is not None and _settings is not None and _psp_sem is not None
     try:
-        resp = await _http.post(
-            f"{_settings.psp_base_url.rstrip('/')}/refunds",
-            json={
-                "transaction_id": str(payload.transaction_id),
-                "account_id": payload.account_id,
-                "refund_id": str(payload.refund_id),
-                "amount": str(payload.amount),
-            },
-            headers={"Idempotency-Key": payload.idempotency_key},
-        )
+        async with _psp_sem:
+            resp = await _http.post(
+                f"{_settings.psp_base_url.rstrip('/')}/refunds",
+                json={
+                    "transaction_id": str(payload.transaction_id),
+                    "account_id": payload.account_id,
+                    "refund_id": str(payload.refund_id),
+                    "amount": str(payload.amount),
+                },
+                headers={"Idempotency-Key": payload.idempotency_key},
+            )
     except httpx.TimeoutException as exc:
         TXG_PSP_REQUESTS_TOTAL.labels(op="refund", outcome="timeout").inc()
         raise InfrastructureError("psp_timeout") from exc
@@ -159,8 +163,9 @@ async def _release_refund_reserve(refund_id: UUID) -> None:
 
 
 async def run(settings: Settings) -> None:
-    global _http, _settings
+    global _http, _settings, _psp_sem
     _settings = settings
+    _psp_sem = asyncio.Semaphore(_PSP_CONCURRENCY)
     setup_logging(settings.service_name, settings.log_level, settings.otel_endpoint)
     setup_telemetry(settings.service_name, settings.otel_endpoint, settings.trace_sample_ratio)
     start_metrics_server(settings.metrics_port)
@@ -169,7 +174,10 @@ async def run(settings: Settings) -> None:
 
     _http = httpx.AsyncClient(
         timeout=settings.psp_http_timeout_s,
-        limits=httpx.Limits(max_connections=settings.max_inflight),
+        limits=httpx.Limits(
+            max_connections=_PSP_CONCURRENCY,
+            max_keepalive_connections=0,
+        ),
     )
     producer = KafkaProducer(
         bootstrap_servers=settings.kafka_bootstrap,

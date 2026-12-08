@@ -126,9 +126,13 @@ def setup_logging(
     root.addHandler(handler)
     root.setLevel(level)
 
-    for name in ("aiokafka", "uvicorn", "uvicorn.error", "uvicorn.access", "sqlalchemy.engine"):
+    for name in ("aiokafka", "uvicorn", "uvicorn.error", "sqlalchemy.engine"):
         logging.getLogger(name).handlers.clear()
         logging.getLogger(name).propagate = True
+    for name in ("uvicorn.access", "httpx", "httpcore"):
+        logging.getLogger(name).handlers.clear()
+        logging.getLogger(name).propagate = True
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(service=service_name)
