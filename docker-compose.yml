@@ -211,6 +211,7 @@ services:
       TXG_REDIS_URL: redis://redis:6379/0
       TXG_OTEL_ENDPOINT: otel-collector:4317
       TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
+      TXG_PSP_WEBHOOK_SECRET: ${TXG_PSP_WEBHOOK_SECRET:-txguard-psp-secret}
       TXG_LOG_LEVEL: INFO
     depends_on:
       kafka:
@@ -371,6 +372,9 @@ services:
       TXG_OTEL_ENDPOINT: otel-collector:4317
       TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
       TXG_METRICS_PORT: "9105"
+      TXG_PSP_ENABLED: ${TXG_PSP_ENABLED:-true}
+      TXG_LIMIT_PER_TX: ${TXG_LIMIT_PER_TX:-1000000}
+      TXG_LIMIT_DAILY: ${TXG_LIMIT_DAILY:-10000000}
       TXG_LOG_LEVEL: INFO
     depends_on:
       kafka:
@@ -387,6 +391,106 @@ services:
         condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9105/metrics')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  psp-emulator:
+    restart: unless-stopped
+    init: true
+    build: .
+    command: ["python", "-m", "txguard.services.psp_emulator"]
+    ports:
+      - "8003:8003"
+    environment:
+      TXG_SERVICE_NAME: psp-emulator
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
+      TXG_PSP_WEBHOOK_URL: http://ingest-api:8000/webhooks/psp
+      TXG_PSP_WEBHOOK_SECRET: ${TXG_PSP_WEBHOOK_SECRET:-txguard-psp-secret}
+      TXG_PSP_FAIL_5XX_RATE: ${TXG_PSP_FAIL_5XX_RATE:-0}
+      TXG_PSP_TIMEOUT_RATE: ${TXG_PSP_TIMEOUT_RATE:-0}
+      TXG_PSP_DELAY_MS: ${TXG_PSP_DELAY_MS:-0}
+      TXG_PSP_WEBHOOK_DUP_RATE: ${TXG_PSP_WEBHOOK_DUP_RATE:-0}
+      TXG_PSP_WEBHOOK_REORDER_DELAY_MS: ${TXG_PSP_WEBHOOK_REORDER_DELAY_MS:-0}
+      TXG_PSP_WEBHOOK_LOSS_RATE: ${TXG_PSP_WEBHOOK_LOSS_RATE:-0}
+      TXG_LOG_LEVEL: INFO
+    depends_on:
+      ingest-api:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  payments-service:
+    restart: unless-stopped
+    init: true
+    build: .
+    command: ["python", "-m", "txguard.services.payments_service"]
+    environment:
+      TXG_SERVICE_NAME: payments-service
+      TXG_KAFKA_BOOTSTRAP: kafka:9092
+      TXG_REDIS_URL: redis://redis:6379/0
+      TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
+      TXG_METRICS_PORT: "9106"
+      TXG_PSP_BASE_URL: http://psp-emulator:8003
+      TXG_PSP_HTTP_TIMEOUT_S: "5"
+      TXG_LOG_LEVEL: INFO
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      psp-emulator:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9106/metrics')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  reconciler:
+    restart: unless-stopped
+    init: true
+    build: .
+    command: ["python", "-m", "txguard.services.reconciler"]
+    environment:
+      TXG_SERVICE_NAME: reconciler
+      TXG_POSTGRES_DSN: postgresql+asyncpg://txguard:txguard@postgres:5432/txguard
+      TXG_OTEL_ENDPOINT: otel-collector:4317
+      TXG_TRACE_SAMPLE_RATIO: ${TXG_TRACE_SAMPLE_RATIO:-1.0}
+      TXG_METRICS_PORT: "9107"
+      TXG_PSP_BASE_URL: http://psp-emulator:8003
+      TXG_RECONCILE_INTERVAL_SECONDS: ${TXG_RECONCILE_INTERVAL_SECONDS:-60}
+      TXG_LOG_LEVEL: INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      psp-emulator:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9107/metrics')"]
       interval: 10s
       timeout: 5s
       retries: 12

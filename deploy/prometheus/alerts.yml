@@ -31,3 +31,12 @@ groups:
         annotations:
           summary: "E2E p99 latency > 2s"
           description: "e2e p99 is {{ $value }}s"
+
+      - alert: TxgReconciliationMismatches
+        expr: max by (kind) (txg_reconciliation_mismatches) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconciliation mismatches: {{ $labels.kind }}"
+          description: "{{ $value }} mismatches ({{ $labels.kind }}) for 2m"

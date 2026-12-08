@@ -67,6 +67,33 @@ scrape_configs:
       - target_label: service
         replacement: ledger-service
 
+  - job_name: payments-service
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["payments-service"]
+        type: A
+        port: 9106
+    relabel_configs:
+      - target_label: service
+        replacement: payments-service
+
+  - job_name: reconciler
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["reconciler"]
+        type: A
+        port: 9107
+    relabel_configs:
+      - target_label: service
+        replacement: reconciler
+
+  - job_name: psp-emulator
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["psp-emulator:8003"]
+        labels:
+          service: psp-emulator
+
   - job_name: loadgen
     metrics_path: /metrics
     static_configs:
