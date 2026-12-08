@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     kafka_bootstrap: str = "kafka:9092"
     redis_url: str = "redis://redis:6379/0"
     redis_max_connections: int = 64
+    redis_socket_timeout: float = 5.0
+    redis_socket_connect_timeout: float = 5.0
+    redis_health_check_interval: int = 30
     postgres_dsn: str = "postgresql+asyncpg://txguard:txguard@postgres:5432/txguard"
     otel_endpoint: str = "otel-collector:4317"
     trace_sample_ratio: float = 1.0
@@ -20,7 +23,7 @@ class Settings(BaseSettings):
     max_inflight: int = 1024
     outbox_batch_size: int = 100
     outbox_poll_interval_ms: int = 200
-    idempotency_ttl_seconds: int = 86_400
+    idempotency_ttl_seconds: int = 900
     consumer_shutdown_timeout_s: float = 25.0
     scoring_batch_size: int = 256
     scoring_batch_ms: int = 20

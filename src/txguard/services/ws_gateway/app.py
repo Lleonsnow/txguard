@@ -25,32 +25,54 @@ from txguard.services.decision_service.stats import STATS_CHANNEL
 log = get_logger(__name__)
 
 ALERT_CHANNELS = ("alerts.decline", "alerts.review", STATS_CHANNEL)
-CLIENT_QUEUE_SIZE = 1000
+CLIENT_QUEUE_SIZE = 256
 
 
 class Hub:
-    """Fan-out without head-of-line blocking: one bounded queue per client, drop on overflow."""
-
-    def __init__(self, instance: str) -> None:
+    def __init__(self, instance: str, max_queued: int = CLIENT_QUEUE_SIZE) -> None:
         self.instance = instance
-        self.clients: dict[WebSocket, asyncio.Queue[str]] = {}
+        self.max_queued = max_queued
+        self.clients: dict[object, asyncio.Queue[str]] = {}
+        self._lock = asyncio.Lock()
+        self._pump_tasks: dict[object, asyncio.Task[None]] = {}
 
-    def add(self, ws: WebSocket) -> asyncio.Queue[str]:
-        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=CLIENT_QUEUE_SIZE)
-        self.clients[ws] = queue
+    def add(self, client: object) -> asyncio.Queue[str]:
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self.max_queued)
+        self.clients[client] = queue
         TXG_WS_CONNECTIONS.labels(instance=self.instance).set(len(self.clients))
         return queue
 
-    def remove(self, ws: WebSocket) -> None:
-        self.clients.pop(ws, None)
-        TXG_WS_CONNECTIONS.labels(instance=self.instance).set(len(self.clients))
+    async def add_ws(self, ws: WebSocket) -> None:
+        queue = self.add(ws)
+        self._pump_tasks[ws] = asyncio.create_task(self._pump(ws, queue))
+
+    async def remove(self, client: object) -> None:
+        async with self._lock:
+            self.clients.pop(client, None)
+            task = self._pump_tasks.pop(client, None)
+            TXG_WS_CONNECTIONS.labels(instance=self.instance).set(len(self.clients))
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def broadcast(self, message: str) -> None:
-        for queue in self.clients.values():
+        for queue in list(self.clients.values()):
             try:
                 queue.put_nowait(message)
             except asyncio.QueueFull:
                 TXG_WS_DROPPED_TOTAL.labels(instance=self.instance).inc()
+
+    async def _pump(self, ws: WebSocket, queue: asyncio.Queue[str]) -> None:
+        try:
+            while True:
+                message = await queue.get()
+                await ws.send_text(message)
+        except Exception:
+            # remove() awaits this task, so detach here; the endpoint's finally does the rest
+            self.clients.pop(ws, None)
+            self._pump_tasks.pop(ws, None)
+            TXG_WS_CONNECTIONS.labels(instance=self.instance).set(len(self.clients))
 
 
 _hub: Hub | None = None
@@ -60,23 +82,31 @@ _stop: asyncio.Event | None = None
 
 
 async def pubsub_loop(hub: Hub, stop: asyncio.Event, redis: Redis) -> None:
-    pubsub = redis.pubsub()
-    await pubsub.subscribe(*ALERT_CHANNELS)
-    log.info("ws_pubsub_subscribed", channels=list(ALERT_CHANNELS))
-    try:
-        while not stop.is_set():
-            msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-            if msg is None:
-                await asyncio.sleep(0.01)
-                continue
-            channel = msg.get("channel")
-            data = msg.get("data")
-            if not channel or not isinstance(data, str):
-                continue
-            hub.broadcast(f'{{"channel": {json.dumps(channel)}, "data": {data}}}')
-    finally:
-        await pubsub.unsubscribe(*ALERT_CHANNELS)
-        await pubsub.aclose()
+    backoff = 0.5
+    while not stop.is_set():
+        pubsub = redis.pubsub()
+        try:
+            await pubsub.subscribe(*ALERT_CHANNELS)
+            log.info("ws_pubsub_subscribed", channels=list(ALERT_CHANNELS))
+            backoff = 0.5
+            while not stop.is_set():
+                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                if msg is None:
+                    await asyncio.sleep(0.01)
+                    continue
+                channel = msg.get("channel")
+                data = msg.get("data")
+                if not channel or not isinstance(data, str):
+                    continue
+                hub.broadcast(f'{{"channel": {json.dumps(channel)}, "data": {data}}}')
+        except Exception as exc:
+            log.warning("ws_pubsub_error", error=repr(exc), backoff_s=backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 8.0)
+        finally:
+            with contextlib.suppress(Exception):
+                await pubsub.unsubscribe(*ALERT_CHANNELS)
+                await pubsub.aclose()
 
 
 async def _heartbeat_loop(hub: Hub, stop: asyncio.Event, interval: float) -> None:
@@ -141,25 +171,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def websocket_endpoint(ws: WebSocket) -> None:
         assert _hub is not None
         await ws.accept()
-        queue = _hub.add(ws)
-
-        async def send_loop() -> None:
-            while True:
-                await ws.send_text(await queue.get())
-
-        async def receive_loop() -> None:
-            with contextlib.suppress(WebSocketDisconnect):
-                while True:
-                    await ws.receive_text()
-
-        tasks = [asyncio.create_task(send_loop()), asyncio.create_task(receive_loop())]
+        await _hub.add_ws(ws)
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            pass
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            _hub.remove(ws)
+            await _hub.remove(ws)
 
     return app
 

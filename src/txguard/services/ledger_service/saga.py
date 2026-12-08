@@ -34,6 +34,10 @@ _SETTLE_SQL = text(
             SELECT 1 FROM ledger_entries
             WHERE transaction_id = :transaction_id AND kind = 'hold'
         )
+        AND NOT EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')
+        )
         ON CONFLICT (transaction_id, kind) DO NOTHING
         RETURNING amount
     )
@@ -50,6 +54,7 @@ _SETTLE_KIND = {
     Decision.APPROVE: ("capture", "funds_captured"),
     Decision.DECLINE: ("release", "funds_released"),
 }
+_EVENT_KIND = {"capture": "funds_captured", "release": "funds_released"}
 
 
 class HoldMissingError(Exception):
@@ -107,6 +112,8 @@ async def apply_decision(
     """
     Returns (event_kind or None, balance_after).
     event_kind is funds_captured / funds_released / None (review).
+    A transaction settles once: a later conflicting decision (redelivery re-scored
+    differently) changes nothing and returns the outcome already recorded.
     """
     if decision == Decision.REVIEW:
         if not await _hold_exists(session, transaction_id):
@@ -127,6 +134,13 @@ async def apply_decision(
     )
     if balance is not None:
         return event_kind, balance
-    if not await _hold_exists(session, transaction_id):
+    settled = await session.scalar(
+        text(
+            "SELECT kind FROM ledger_entries"
+            " WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')"
+        ),
+        {"transaction_id": transaction_id},
+    )
+    if settled is None:
         raise HoldMissingError(f"hold missing for {transaction_id}")
-    return event_kind, await _balance(session, account_id)
+    return _EVENT_KIND[settled], await _balance(session, account_id)

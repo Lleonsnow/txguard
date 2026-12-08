@@ -14,6 +14,7 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 from pydantic import ValidationError
 from redis.asyncio import Redis
 
+from txguard.common.errors import InfrastructureError, PermanentError, is_infrastructure_error
 from txguard.common.idempotency import is_processed, mark_processed
 from txguard.common.kafka.producer import KafkaProducer
 from txguard.common.logging import get_logger
@@ -35,10 +36,8 @@ IN_PROCESS_RETRIES = 3
 MAX_ATTEMPT = 5
 RETRY_BACKOFF_S = 1.0
 COMMIT_INTERVAL_S = 1.0
-
-
-class PermanentError(Exception):
-    """Non-retryable processing error (schema/validation)."""
+INFRA_BACKOFF_S = 0.5
+INFRA_BACKOFF_MAX_S = 8.0
 
 
 class _RebalanceListener(ConsumerRebalanceListener):  # type: ignore[misc]
@@ -177,7 +176,6 @@ class KafkaConsumer:
         ctx = propagate.extract(carrier)
         topic = record.topic
         started = time.perf_counter()
-        outcome = "ok"
         with tracer.start_as_current_span(
             f"process {topic}",
             context=ctx,
@@ -194,58 +192,88 @@ class KafkaConsumer:
                     record.key.decode("utf-8", errors="replace"),
                 )
             event_id = _extract_event_id(record)
-            try:
-                if event_id is not None and await is_processed(
-                    self._redis, self._group_id, event_id
-                ):
-                    outcome = "duplicate"
-                    await self._mark_offset(record)
-                    return
-
-                await self._handle_with_retries(record)
-                if event_id is not None:
-                    await mark_processed(
-                        self._redis, self._group_id, event_id, self._idempotency_ttl_seconds
+            infra_backoff = INFRA_BACKOFF_S
+            outcome = "infra"
+            while not self._stop.is_set():
+                try:
+                    outcome = await self._attempt(record, carrier, event_id, span)
+                    break
+                except Exception as exc:
+                    if not is_infrastructure_error(exc):
+                        raise
+                    TXG_EVENTS_CONSUMED_TOTAL.labels(
+                        service=self._service_name, topic=topic, outcome="infra"
+                    ).inc()
+                    log.warning(
+                        "consumer_infra_wait", topic=topic, error=repr(exc), backoff_s=infra_backoff
                     )
-                await self._mark_offset(record)
-            except PermanentError as exc:
-                outcome = "dlq"
-                span.record_exception(exc)
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
-                await self._send_dlq(record, carrier, str(exc))
-                await self._mark_offset(record)
-            except Exception as exc:
-                outcome = "retry"
-                log.warning("consumer_event_retry", topic=topic, error=repr(exc))
-                span.record_exception(exc)
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
-                await self._send_retry_or_dlq(record, carrier, str(exc))
-                await self._mark_offset(record)
-            finally:
+                    span.record_exception(exc)
+                    await asyncio.sleep(infra_backoff)
+                    infra_backoff = min(infra_backoff * 2, INFRA_BACKOFF_MAX_S)
+            observe_with_trace(
+                TXG_EVENT_PROCESSING_SECONDS,
+                time.perf_counter() - started,
+                service=self._service_name,
+                topic=topic,
+            )
+            if outcome != "infra":
                 TXG_EVENTS_CONSUMED_TOTAL.labels(
                     service=self._service_name,
                     topic=topic,
                     outcome=outcome,
                 ).inc()
-                observe_with_trace(
-                    TXG_EVENT_PROCESSING_SECONDS,
-                    time.perf_counter() - started,
-                    service=self._service_name,
-                    topic=topic,
-                )
+
+    async def _attempt(
+        self,
+        record: ConsumerRecord[bytes, bytes],
+        carrier: dict[str, str],
+        event_id: str | None,
+        span: trace.Span,
+    ) -> str:
+        """One processing attempt; infrastructure errors propagate to the caller's wait loop."""
+        if event_id is not None and await is_processed(self._redis, self._group_id, event_id):
+            await self._mark_offset(record)
+            return "duplicate"
+        try:
+            await self._handle_with_retries(record)
+        except PermanentError as exc:
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            await self._send_dlq(record, carrier, str(exc))
+            await self._mark_offset(record)
+            return "dlq"
+        except Exception as exc:
+            if is_infrastructure_error(exc):
+                raise
+            log.warning("consumer_event_retry", topic=record.topic, error=repr(exc))
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            await self._send_retry_or_dlq(record, carrier, str(exc))
+            await self._mark_offset(record)
+            return "retry"
+        if event_id is not None:
+            await mark_processed(
+                self._redis, self._group_id, event_id, self._idempotency_ttl_seconds
+            )
+        await self._mark_offset(record)
+        return "ok"
 
     async def _handle_with_retries(self, record: ConsumerRecord[bytes, bytes]) -> None:
         delay = 0.05
         last_exc: Exception | None = None
-        for attempt in range(1, IN_PROCESS_RETRIES + 1):
+        app_attempts = 0
+        while True:
             try:
                 await self._handler(record)
                 return
             except (ValidationError, json.JSONDecodeError, PermanentError) as exc:
                 raise PermanentError(str(exc)) from exc
             except Exception as exc:
+                if is_infrastructure_error(exc):
+                    raise
                 last_exc = exc
-                if attempt == IN_PROCESS_RETRIES:
+                app_attempts += 1
+                if app_attempts >= IN_PROCESS_RETRIES:
                     break
                 await asyncio.sleep(delay)
                 delay *= 2
@@ -333,7 +361,10 @@ class KafkaConsumer:
                 if not done:
                     self._completed_offsets.pop(tp, None)
             if to_commit:
-                await self._consumer.commit(to_commit)
+                try:
+                    await self._consumer.commit(to_commit)
+                except Exception as exc:
+                    log.warning("kafka_commit_failed", error=repr(exc))
 
     async def _drain(self, timeout: float) -> None:
         tasks = [t for ts in self._partition_tasks.values() for t in ts]
@@ -398,3 +429,12 @@ def _extract_event_id(record: ConsumerRecord[bytes, bytes]) -> str | None:
     if isinstance(raw, dict) and "event_id" in raw:
         return str(raw["event_id"])
     return None
+
+
+__all__ = [
+    "InfrastructureError",
+    "KafkaConsumer",
+    "PermanentError",
+    "decode_json",
+    "topic_partition",
+]

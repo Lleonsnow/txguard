@@ -1,5 +1,6 @@
 services:
   kafka:
+    restart: unless-stopped
     image: apache/kafka:3.9.1
     ports:
       - "29092:29092"
@@ -39,6 +40,7 @@ services:
     restart: "no"
 
   kafka-ui:
+    restart: unless-stopped
     image: kafbat/kafka-ui:latest
     ports:
       - "8085:8080"
@@ -51,6 +53,7 @@ services:
         condition: service_healthy
 
   kafka-exporter:
+    restart: unless-stopped
     image: danielqsj/kafka-exporter:v1.8.0
     command:
       - --kafka.server=kafka:9092
@@ -61,6 +64,7 @@ services:
         condition: service_healthy
 
   redis:
+    restart: unless-stopped
     image: redis:7-alpine
     ports:
       - "6380:6379"
@@ -71,6 +75,7 @@ services:
       retries: 10
 
   postgres:
+    restart: unless-stopped
     image: postgres:16-alpine
     ports:
       - "5433:5432"
@@ -87,6 +92,7 @@ services:
       retries: 10
 
   otel-collector:
+    restart: unless-stopped
     image: otel/opentelemetry-collector-contrib:0.114.0
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
@@ -105,6 +111,7 @@ services:
       start_period: 5s
 
   tempo:
+    restart: unless-stopped
     image: grafana/tempo:2.6.1
     command: ["-config.file=/etc/tempo/tempo.yaml"]
     volumes:
@@ -120,6 +127,7 @@ services:
       start_period: 15s
 
   loki:
+    restart: unless-stopped
     image: grafana/loki:3.2.1
     command: ["-config.file=/etc/loki/loki.yaml"]
     volumes:
@@ -135,6 +143,7 @@ services:
       start_period: 15s
 
   prometheus:
+    restart: unless-stopped
     image: prom/prometheus:v2.55.1
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -154,6 +163,7 @@ services:
       retries: 6
 
   grafana:
+    restart: unless-stopped
     image: grafana/grafana:11.3.9
     ports:
       - "3000:3000"
@@ -188,6 +198,8 @@ services:
     restart: "no"
 
   ingest-api:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.ingest_api"]
     ports:
@@ -219,6 +231,8 @@ services:
       start_period: 20s
 
   outbox-relay:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.outbox_relay"]
     environment:
@@ -250,6 +264,8 @@ services:
       start_period: 20s
 
   feature-worker:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.feature_worker"]
     environment:
@@ -277,6 +293,8 @@ services:
       start_period: 20s
 
   scoring-worker:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.scoring_worker"]
     environment:
@@ -310,6 +328,8 @@ services:
       start_period: 30s
 
   decision-service:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.decision_service"]
     environment:
@@ -339,6 +359,8 @@ services:
       start_period: 20s
 
   ledger-service:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.ledger_service"]
     environment:
@@ -371,6 +393,8 @@ services:
       start_period: 20s
 
   loadgen:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.loadgen"]
     ports:
@@ -409,6 +433,8 @@ services:
       start_period: 20s
 
   ws-gateway:
+    restart: unless-stopped
+    init: true
     build: .
     command: ["python", "-m", "txguard.services.ws_gateway"]
     ports:

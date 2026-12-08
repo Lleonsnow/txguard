@@ -172,3 +172,33 @@ async def test_batch_failure_isolated_to_bad_event(
             await bad.future
     finally:
         await close_db()
+
+
+@pytest.mark.asyncio
+async def test_conflicting_decision_does_not_settle_twice(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tx_id = new_uuid7()
+    amount = Decimal("9.00")
+    async with session_factory() as session:
+        await apply_hold(session, transaction_id=tx_id, account_id="acc-twice", amount=amount)
+        first = await apply_decision(
+            session,
+            transaction_id=tx_id,
+            account_id="acc-twice",
+            amount=amount,
+            decision=Decision.APPROVE,
+        )
+        second = await apply_decision(
+            session,
+            transaction_id=tx_id,
+            account_id="acc-twice",
+            amount=amount,
+            decision=Decision.DECLINE,
+        )
+        await session.commit()
+
+        account = await session.get(AccountRow, "acc-twice")
+        assert account is not None
+        assert first[0] == second[0] == "funds_captured"
+        assert (account.held, account.balance) == (Decimal("0"), INITIAL_BALANCE - amount)

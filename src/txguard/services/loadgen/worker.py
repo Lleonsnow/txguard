@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import random
@@ -132,22 +133,32 @@ async def run_worker(
         log.info("loadgen_config_applied", **cfg.to_public(), process=process_id, rate=rate)
 
     async def control_loop() -> None:
-        pubsub = redis.pubsub()
-        await pubsub.subscribe(CONTROL_CHANNEL)
-        try:
-            while not stop_event.is_set():
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                if msg is None:
-                    await asyncio.sleep(0.01)
-                    continue
-                data = msg.get("data")
-                if not data:
-                    continue
-                raw = json.loads(data) if isinstance(data, str) else data
-                await apply_cfg(LoadgenConfig.from_mapping(raw, cfg))
-        finally:
-            await pubsub.unsubscribe(CONTROL_CHANNEL)
-            await pubsub.aclose()
+        backoff = 0.5
+        while not stop_event.is_set():
+            pubsub = redis.pubsub()
+            try:
+                await pubsub.subscribe(CONTROL_CHANNEL)
+                refreshed = await read_config(redis, defaults)
+                await apply_cfg(refreshed)
+                backoff = 0.5
+                while not stop_event.is_set():
+                    msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    if msg is None:
+                        await asyncio.sleep(0.01)
+                        continue
+                    data = msg.get("data")
+                    if not data:
+                        continue
+                    raw = json.loads(data) if isinstance(data, str) else data
+                    await apply_cfg(LoadgenConfig.from_mapping(raw, cfg))
+            except Exception as exc:
+                log.warning("loadgen_pubsub_error", error=repr(exc), backoff_s=backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 8.0)
+            finally:
+                with contextlib.suppress(Exception):
+                    await pubsub.unsubscribe(CONTROL_CHANNEL)
+                    await pubsub.aclose()
 
     async def send_one(row: SyntheticTransaction) -> None:
         tx = row.transaction
