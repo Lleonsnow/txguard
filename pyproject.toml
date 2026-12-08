@@ -19,6 +19,12 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.49b0",
     "opentelemetry-instrumentation-asgi>=0.49b0",
     "prometheus-client>=0.21.0",
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg>=0.32.0",
+    "alembic>=1.20.1",
+    "redis>=8.2.0",
+    "opentelemetry-instrumentation-asyncpg>=0.67b1",
+    "opentelemetry-instrumentation-redis>=0.67b1",
 ]
 
 [dependency-groups]
@@ -27,6 +33,7 @@ dev = [
     "mypy>=1.13.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
+    "testcontainers[kafka,postgres,redis]>=4.0",
 ]
 
 [build-system]
@@ -52,7 +59,7 @@ packages = ["txguard"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["aiokafka", "aiokafka.*"]
+module = ["aiokafka", "aiokafka.*", "testcontainers", "testcontainers.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
