@@ -7,14 +7,15 @@ from typing import Any
 
 import structlog
 from opentelemetry import logs, trace
-from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.grpc.log_exporter import OTLPLogExporter
 from opentelemetry.logs import SeverityNumber
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 from structlog.types import Processor
 
 _otel_ready = False
+_logger_provider: LoggerProvider | None = None
 
 
 def _add_trace_context(
@@ -74,7 +75,7 @@ def setup_logging(
     log_level: str = "INFO",
     otel_endpoint: str | None = None,
 ) -> None:
-    global _otel_ready
+    global _otel_ready, _logger_provider
     level = getattr(logging, log_level.upper(), logging.INFO)
 
     if otel_endpoint is not None:
@@ -85,28 +86,60 @@ def setup_logging(
             BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, insecure=True))
         )
         logs.set_logger_provider(logger_provider)
+        _logger_provider = logger_provider
         _otel_ready = True
 
-    processors: list[Processor] = [
+    shared_processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
         _add_trace_context,
         _emit_otel_log,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
-        structlog.processors.JSONRenderer(),
     ]
 
     structlog.configure(
-        processors=processors,
+        processors=[
+            *shared_processors,
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
         wrapper_class=structlog.make_filtering_bound_logger(level),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
+        logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
+
+    formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared_processors,
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(formatter)
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(level)
+
+    for name in ("aiokafka", "uvicorn", "uvicorn.error", "uvicorn.access", "sqlalchemy.engine"):
+        logging.getLogger(name).handlers.clear()
+        logging.getLogger(name).propagate = True
+
     structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(service=service_name)
+
+
+def shutdown_logging() -> None:
+    global _otel_ready, _logger_provider
+    if _logger_provider is not None:
+        _logger_provider.shutdown()
+        _logger_provider = None
+    _otel_ready = False
 
 
 def get_logger(name: str | None = None) -> Any:

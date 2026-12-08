@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     trace_sample_ratio: float = 1.0
     metrics_port: int = 9100
     log_level: str = "INFO"
+    max_inflight: int = 64
+    outbox_batch_size: int = 100
+    outbox_poll_interval_ms: int = 200
+    idempotency_ttl_seconds: int = 86_400
+    consumer_shutdown_timeout_s: float = 25.0
 
 
 @lru_cache
