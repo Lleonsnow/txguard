@@ -61,12 +61,14 @@
 | `<topic>.dlq.v1` | 1 | исходный | 14d | базовый consumer | — (разбор вручную) |
 
 Семантика доставки:
-- Продюсер: `acks=all`, `enable_idempotence=True`, `linger_ms=5`, сжатие `lz4`.
+- Продюсер: `acks=all`, `enable_idempotence=True`, `linger_ms=5`, `max_batch_size=262144`, сжатие `lz4`.
 - Консьюмер: `enable_auto_commit=False`. Offset коммитится после успешной обработки (at-least-once), по партиции только непрерывный префикс завершённых offset'ов, потому что обработка параллельна по ключам. Коммит раз в секунду и при rebalance/остановке; в полёте до `TXG_MAX_INFLIGHT` задач.
 - Redis-пул блокирующий (`TXG_REDIS_MAX_CONNECTIONS`): задачи ждут свободное соединение. Пул redis-py по умолчанию при inflight больше 100 бросает `Too many connections`, и события уходят в retry.
 - Идемпотентность: перед обработкой проверяется `idem:{group}:{event_id}`, ключ ставится **только после** успеха. Ставить его до обработки нельзя: kill -9 посреди обработки превратит событие в «дубль» и оно потеряется. Падение между handler и `SET` даёт повторную обработку, поэтому побочные эффекты должны быть идемпотентны сами (UNIQUE в ledger).
 - Retry: при временной ошибке до 3 попыток в процессе с экспоненциальной паузой. Если не помогло, событие уходит в `.retry.v1` с заголовками `x-attempt` и `x-not-before` (пауза 1, 2, 4, 8 с: консьюмер ждёт до этого момента, прежде чем обработать), после `x-attempt>=5` в `.dlq.v1` с заголовками `x-error`, `x-original-topic`. Невалидное событие (не прошло схему) сразу идёт в DLQ.
+- Недоступность инфраструктуры (обрыв соединения или таймаут Redis, Postgres, Kafka — по цепочке причин, `common/errors.py`) попыток не тратит: консьюмер ждёт с паузой 0.5 → 8 с и повторяет то же событие, `outcome=infra`. Ошибки данных (constraint, тип, Lua `ResponseError`) идут обычным путём retry → DLQ, иначе одно ядовитое событие навсегда заняло бы цепочку ключа и остановило коммит партиции.
 - Rebalance: `ConsumerRebalanceListener`. В `on_partitions_revoked` дождаться задач по отзываемым партициям и закоммитить их offset. Метрика `txg_rebalances_total`.
+- Сервисы приложения в compose: `restart: unless-stopped` и `init: true` (PID 1 — tini, он пробрасывает SIGTERM; `kill -9` по python — настоящее падение, а `docker kill` Docker считает ручной остановкой и не перезапускает).
 - Graceful shutdown по SIGTERM: перестать брать новые сообщения, дождаться in-flight задач (таймаут 25 с), закоммитить, закрыть продюсер.
 
 ### Что такое rebalance
@@ -98,7 +100,7 @@ payload: <схема события>
 `FeatureVector` (рассчитывается в `domain/features.py`, тот же код используется при обучении; совпадение Redis-окон с обучающими проверяет `tests/integration/test_feature_windows.py`; все окна, включая `seconds_since_last_tx`, ограничены 24 часами):
 `tx_count_1m, tx_count_1h, amount_sum_1h, amount_avg_24h, amount_ratio_to_avg, distinct_countries_24h, distinct_devices_24h, seconds_since_last_tx, is_new_device, is_night, mcc_risk, channel`.
 
-Saga в ledger-service: `transaction.created` → hold. Затем `decision.made` approve → capture, decline → release (компенсация), review → hold остаётся. Транзакция и решение приходят из разных топиков, порядок между ними не гарантирован: если `decision.made` пришёл раньше hold, ledger ставит hold сам в той же транзакции БД, а поздний `transaction.created` становится no-op (UNIQUE). Ждать hold через retry нельзя: под нагрузкой это петля, где отставание по `transactions.v1` порождает retry, а retry увеличивает отставание.
+Saga в ledger-service: `transaction.created` → hold. Затем `decision.made` approve → capture, decline → release (компенсация), review → hold остаётся. Транзакция и решение приходят из разных топиков, порядок между ними не гарантирован: если `decision.made` пришёл раньше hold, ledger ставит hold сам в той же транзакции БД, а поздний `transaction.created` становится no-op (UNIQUE). Ждать hold через retry нельзя: под нагрузкой это петля, где отставание по `transactions.v1` порождает retry, а retry увеличивает отставание. Транзакция рассчитывается один раз: повторная доставка в feature/scoring порождает новое решение с новым `event_id`, и если оно отличается (approve после decline), ledger ничего не меняет и возвращает уже записанный исход.
 
 Каждая операция ledger — один атомарный SQL (`INSERT … ON CONFLICT` + `UPDATE accounts`), без `SELECT FOR UPDATE`. События копятся в батч и коммитятся одной транзакцией: при коммите на каждое событие потолок задаёт fsync WAL (~1400 коммитов/с), и масштабирование не помогает. Внутри батча события сортируются по счёту (единый порядок блокировок между инстансами); если батч упал, события применяются по одному, и ошибка достаётся только виновному.
 
@@ -106,16 +108,18 @@ Saga в ledger-service: `transaction.created` → hold. Затем `decision.mad
 
 | Ключ / канал | Тип | Назначение | TTL |
 |---|---|---|---|
-| `feat:{account_id}:tx` | ZSET (score=ts, member=`tx_id:amount`) | скользящие окна count/sum | 24h |
+| `feat:{account_id}:tx` | ZSET (score=ts, member=`tx_id:amount`) | точные окна count/sum 1m/1h | ~1h |
+| `feat:{account_id}:buckets` | HASH (`c:{hour}`, `s:{hour}`, `last_ts`) | 24h агрегаты часовыми бакетами; `seconds_since_last_tx` тоже ограничен 24h | ~25h |
+| `feat:{account_id}:snap` | HASH (member → снимок признаков) | повторная доставка того же события возвращает тот же снимок и ничего не обновляет | ~1h |
 | `feat:{account_id}:countries` | ZSET (member=country) | distinct countries 24h | 24h |
 | `feat:{account_id}:devices` | ZSET (member=device_id) | distinct devices / new device | 30d |
-| `idem:{group}:{event_id}` | STRING (`EXISTS` до обработки, `SET EX` после успеха) | идемпотентность консьюмеров | 24h |
+| `idem:{group}:{event_id}` | STRING (`EXISTS` до обработки, `SET EX` после успеха) | идемпотентность консьюмеров: окно покрывает повторную доставку (rebalance, рестарт, retry-топик), а не сутки — при 1000 tx/s пять групп пишут ~5000 ключей/с, 24h заняли бы десятки ГБ | 15 min (`TXG_IDEMPOTENCY_TTL_SECONDS`) |
 | `loadgen:config` | HASH | текущие `rps, fraud_rate, mode, accounts` | — |
 | `loadgen.control` | PubSub канал | изменение конфига рассылается всем процессам loadgen | — |
 | `alerts.decline`, `alerts.review` | PubSub каналы | алерты в дашборд | — |
 | `stats.tick` | PubSub канал | агрегаты раз в секунду от decision-service | — |
 
-Обновление окон признаков: Lua-скрипт через `EVALSHA` за один round-trip. Стоимость скрипта растёт с числом записей в 24-часовом окне счёта, поэтому loadgen по умолчанию раскладывает поток на 100k счетов (`lg-000000…`): на 1000 счетах Redis упирается в CPU уже около 750 событий/с.
+Обновление окон признаков: Lua-скрипт через `EVALSHA` за один round-trip. Точные `tx_count_1m` / `tx_count_1h` / `amount_sum_1h` считаются по ZSET ~1h; `amount_sum_24h` / `tx_count_24h` — сумма часовых бакетов (текущий час + 23 предыдущих). Loadgen по умолчанию раскладывает поток на 100k счетов (`lg-000000…`).
 
 Почему здесь Redis PubSub, а не Kafka: алерты и управление loadgen нужны «здесь и сейчас» всем подписчикам, хранить и перечитывать их не требуется, задержка важнее гарантий. Всё, что должно переживать сбой, идёт через Kafka.
 
@@ -144,12 +148,12 @@ Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
 Цепочка: `POST :8002/config {rps, fraud_rate, mode}` → `HSET loadgen:config` + `PUBLISH loadgen.control` → каждый из N процессов loadgen ставит себе лимит `rps / N` в token bucket. При старте процесс читает `HGETALL loadgen:config`.
 
 Режимы:
-- `http`: полный путь через ingest-api, Postgres и outbox. Реалистичный потолок на ноутбуке около 2–10k RPS (зависит от железа). Дальше растёт латентность ingest.
+- `http`: полный путь через ingest-api, Postgres и outbox. Замер k6 (`load/http.js`, `POST /transactions`): один процесс ingest-api упирается в CPU на ~350 req/s (p99 0.44 с), на 250 req/s p99 56 мс; Postgres при этом загружен меньше чем наполовину. Для большего — `POST /transactions:batch` или несколько процессов uvicorn.
 - `kafka`: loadgen пишет `transaction.created` прямо в `transactions.v1`, минуя HTTP и БД. Сам loadgen (4 процесса) выдаёт до ~30k событий/с точно по цели и около 33k при цели 100k (упирается в CPU).
 
 `fraud_rate` означает долю строк-фрода в потоке, а не долю серий.
 
-Потолок конвейера (замер на 16 ядрах, всё в одном compose): Python-консьюмер обрабатывает около 1000 сообщений/с на процесс, а транзакция проходит пять консьюмеров (feature, scoring, decision и дважды ledger). Один инстанс feature/scoring/decision держит около 1000 tx/s с e2e p99 0.17 с; ledger обрабатывает ~1160 сообщений/с, то есть ~580 tx/s (два события на транзакцию). С масштабированием полный конвейер вместе с ledger держит ~900–1000 tx/s, дальше упирается в CPU хоста; без ledger — до ~2000–2500 решений/с. Цифры выше этого показывают рост lag, а не обработку.
+Потолок конвейера (замер на 16 ядрах, всё в одном compose): транзакция проходит пять консьюмеров (feature, scoring, decision и дважды ledger). Один feature-worker обрабатывает ~1700 сообщений/с (было ~1000 до hiredis, `max_batch_size` и бакетов), scoring и decision успевают за ним; ledger обрабатывает ~1180 сообщений/с, то есть ~590 tx/s (два события на транзакцию). С масштабированием полный конвейер вместе с ledger держит ~900–1000 tx/s, дальше упирается в CPU хоста; без ledger — до ~2000–2500 решений/с. Цифры выше этого показывают рост lag, а не обработку.
 
 Сценарий демонстрации (проверен на 900 RPS): поднять RPS → ledger-service первым упирается в CPU → в Grafana растёт consumer lag → `make scale s=ledger-service n=3` и `make scale s=feature-worker n=2` → rebalance (пауза, всплеск) → throughput ledger растёт примерно вдвое, lag уходит за ~4 минуты.
 
@@ -165,7 +169,7 @@ Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
 
 | Метрика | Тип | Лейблы |
 |---|---|---|
-| `txg_events_consumed_total` | counter | service, topic, outcome (ok/retry/dlq/duplicate) |
+| `txg_events_consumed_total` | counter | service, topic, outcome (ok/retry/dlq/duplicate/infra; infra — каждая пауза ожидания инфраструктуры) |
 | `txg_events_produced_total` | counter | service, topic |
 | `txg_event_processing_seconds` | histogram | service, topic |
 | `txg_e2e_latency_seconds` | histogram | decision (от `created_at` до решения) |
