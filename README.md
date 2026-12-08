@@ -1,5 +1,7 @@
 # txguard
 
+[![CI](https://github.com/Lleonsnow/txguard/actions/workflows/ci.yml/badge.svg)](https://github.com/Lleonsnow/txguard/actions/workflows/ci.yml)
+
 Учебный highload event-driven антифрод: Kafka → признаки → ML-скоринг → решения → ledger, с ползунком нагрузки в браузере и полной наблюдаемостью в Grafana.
 
 Подробности: [`docs/architecture.md`](docs/architecture.md), [`docs/roadmap.md`](docs/roadmap.md).
