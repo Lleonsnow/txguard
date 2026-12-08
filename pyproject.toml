@@ -25,6 +25,9 @@ dependencies = [
     "redis>=8.2.0",
     "opentelemetry-instrumentation-asyncpg>=0.67b1",
     "opentelemetry-instrumentation-redis>=0.67b1",
+    "scikit-learn>=1.9.1",
+    "joblib>=1.6.0",
+    "threadpoolctl>=3.5",
 ]
 
 [dependency-groups]
@@ -59,7 +62,16 @@ packages = ["txguard"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["aiokafka", "aiokafka.*", "testcontainers", "testcontainers.*"]
+module = [
+    "aiokafka",
+    "aiokafka.*",
+    "testcontainers",
+    "testcontainers.*",
+    "sklearn",
+    "sklearn.*",
+    "joblib",
+    "threadpoolctl",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
