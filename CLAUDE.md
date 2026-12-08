@@ -7,9 +7,9 @@
 
 ## Стек
 - Python 3.13, `uv`, `uvloop`
-- FastAPI, Pydantic v2, pydantic-settings
+- FastAPI, Pydantic v2, pydantic-settings, httpx (loadgen)
 - Kafka 3.x (KRaft, без ZooKeeper), клиент `aiokafka`
-- Redis 7 (`redis.asyncio`): PubSub, окна признаков, идемпотентность
+- Redis 7 (`redis.asyncio` + hiredis): PubSub, окна признаков, идемпотентность
 - Postgres 16, SQLAlchemy 2 async + asyncpg, Alembic
 - scikit-learn (HistGradientBoostingClassifier), joblib
 - OpenTelemetry → OTel Collector → Tempo (трейсы), Prometheus (метрики), Loki (логи); Grafana
@@ -68,6 +68,7 @@ load/          # сценарии k6
 - Число партиций `transactions.*` равно 12. Это потолок параллелизма одной consumer group: 13-й инстанс будет простаивать.
 - 100k RPS через HTTP и outbox на одной машине недостижимы. Для высоких скоростей loadgen работает в режиме `kafka` (пишет напрямую в `transactions.v1`), подробности в `docs/architecture.md`.
 - Redis-клиент создавай только через `common/redis.init_redis`: дефолтный пул redis-py при inflight больше 100 бросает `Too many connections`, и события молча уходят в retry.
+- Падение воркера имитируй через `docker exec <id> sh -c 'kill -9 -1'` (у сервисов `init: true`): `docker kill` Docker считает ручной остановкой и не перезапускает контейнер.
 - Prometheus читает `deploy/prometheus.yml` только при старте: после правки делай `docker compose restart prometheus`.
 - sklearn (HistGradientBoosting) в каждом процессе поднимает OpenMP-потоки на все ядра. В процессах пула ставь `OMP_NUM_THREADS=1` **до** загрузки модели: `threadpool_limits` до импорта sklearn ничего не ограничивает, и пул деградирует в сотни раз.
 - Синтетика детерминирована (`DEFAULT_NOW`); реальное время передавай в генератор явно.
