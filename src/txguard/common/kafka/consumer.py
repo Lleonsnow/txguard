@@ -33,6 +33,7 @@ MessageHandler = Callable[[ConsumerRecord[bytes, bytes]], Awaitable[None]]
 IN_PROCESS_RETRIES = 3
 MAX_ATTEMPT = 5
 RETRY_BACKOFF_S = 1.0
+COMMIT_INTERVAL_S = 1.0
 
 
 class PermanentError(Exception):
@@ -116,13 +117,16 @@ class KafkaConsumer:
         if self._consumer is None:
             raise RuntimeError("consumer not started")
 
+        last_commit = time.monotonic()
         try:
             while not self._stop.is_set():
-                batch = await self._consumer.getmany(timeout_ms=500, max_records=50)
+                batch = await self._consumer.getmany(timeout_ms=500, max_records=500)
                 for _tp, records in batch.items():
                     for record in records:
                         await self._schedule(record)
-                await self._commit_pending()
+                if time.monotonic() - last_commit >= COMMIT_INTERVAL_S:
+                    await self._commit_pending()
+                    last_commit = time.monotonic()
             await self._drain(timeout=self._shutdown_timeout_s)
             await self._commit_pending()
         finally:
@@ -211,6 +215,7 @@ class KafkaConsumer:
                 await self._mark_offset(record)
             except Exception as exc:
                 outcome = "retry"
+                log.warning("consumer_event_retry", topic=topic, error=repr(exc))
                 span.record_exception(exc)
                 span.set_status(Status(StatusCode.ERROR, str(exc)))
                 await self._send_retry_or_dlq(record, carrier, str(exc))

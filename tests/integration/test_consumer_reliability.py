@@ -13,9 +13,11 @@ from aiokafka import AIOKafkaConsumer, ConsumerRecord
 from aiokafka.admin import AIOKafkaAdminClient
 from redis.asyncio import Redis
 
+from txguard.common.config import Settings
 from txguard.common.ids import new_uuid7
 from txguard.common.kafka.consumer import KafkaConsumer, PermanentError
 from txguard.common.kafka.producer import KafkaProducer
+from txguard.common.redis import close_redis, init_redis
 from txguard.common.topics import dlq_topic
 from txguard.events.envelope import EventEnvelope
 from txguard.events.transaction import Channel, TransactionCreated
@@ -316,3 +318,13 @@ async def test_offsets_committed_when_topic_goes_idle(
     await producer.stop()
 
     assert any(meta.offset > 0 for meta in committed.values())
+
+
+@pytest.mark.asyncio
+async def test_redis_pool_waits_when_inflight_exceeds_connections(redis_url: str) -> None:
+    redis = await init_redis(Settings(redis_url=redis_url, redis_max_connections=4))
+    try:
+        results = await asyncio.gather(*(redis.exists(f"k:{i}") for i in range(200)))
+        assert results == [0] * 200
+    finally:
+        await close_redis()

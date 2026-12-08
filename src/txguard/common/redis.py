@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from redis.asyncio import Redis
+from redis.asyncio import BlockingConnectionPool, Redis
 
 from txguard.common.config import Settings
 
@@ -9,7 +9,12 @@ _redis: Redis | None = None
 
 async def init_redis(settings: Settings) -> Redis:
     global _redis
-    _redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    pool = BlockingConnectionPool.from_url(
+        settings.redis_url,
+        max_connections=settings.redis_max_connections,
+        decode_responses=True,
+    )
+    _redis = Redis.from_pool(pool)
     await _redis.ping()
     return _redis
 

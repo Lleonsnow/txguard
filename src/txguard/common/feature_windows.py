@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from redis.asyncio import Redis
+from redis.commands.core import AsyncScript
 
 from txguard.domain.features import WindowSnapshot
 from txguard.events.transaction import TransactionCreated
@@ -101,22 +102,20 @@ class RedisWindowResult:
     snapshot: WindowSnapshot
 
 
+_scripts: dict[int, AsyncScript] = {}
+
+
 async def update_windows(redis: Redis, tx: TransactionCreated) -> WindowSnapshot:
     ts = tx.created_at.timestamp()
     amount = float(tx.amount)
     member = f"{tx.transaction_id}:{amount}"
     account = tx.account_id
-    result = await redis.eval(
-        UPDATE_WINDOWS,
-        3,
-        f"feat:{account}:tx",
-        f"feat:{account}:countries",
-        f"feat:{account}:devices",
-        str(ts),
-        member,
-        str(amount),
-        tx.country,
-        tx.device_id,
+    script = _scripts.get(id(redis))
+    if script is None:
+        script = _scripts[id(redis)] = redis.register_script(UPDATE_WINDOWS)
+    result = await script(
+        keys=[f"feat:{account}:tx", f"feat:{account}:countries", f"feat:{account}:devices"],
+        args=[str(ts), member, str(amount), tx.country, tx.device_id],
     )
     seconds_raw = float(result[7])
     return WindowSnapshot(
