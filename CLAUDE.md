@@ -67,6 +67,7 @@ load/          # сценарии k6
 - `aiokafka` не поддерживает cooperative-sticky rebalance, только eager. Offset коммить в `ConsumerRebalanceListener.on_partitions_revoked`, иначе после rebalance будут дубли.
 - Число партиций `transactions.*` равно 12. Это потолок параллелизма одной consumer group: 13-й инстанс будет простаивать.
 - 100k RPS через HTTP и outbox на одной машине недостижимы. Для высоких скоростей loadgen работает в режиме `kafka` (пишет напрямую в `transactions.v1`), подробности в `docs/architecture.md`.
+- Redis-клиент создавай только через `common/redis.init_redis`: дефолтный пул redis-py при inflight больше 100 бросает `Too many connections`, и события молча уходят в retry.
 - Prometheus читает `deploy/prometheus.yml` только при старте: после правки делай `docker compose restart prometheus`.
 - sklearn (HistGradientBoosting) в каждом процессе поднимает OpenMP-потоки на все ядра. В процессах пула ставь `OMP_NUM_THREADS=1` **до** загрузки модели: `threadpool_limits` до импорта sklearn ничего не ограничивает, и пул деградирует в сотни раз.
 - Синтетика детерминирована (`DEFAULT_NOW`); реальное время передавай в генератор явно.
