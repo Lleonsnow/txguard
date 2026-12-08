@@ -51,8 +51,10 @@
  POST /transactions/{id}/refunds (Idempotency-Key) ──► refunds + outbox refund.requested ──► payments.v1
    ──► payments-service ──► PSP POST /refunds ──► webhook psp.refund_succeeded ──► ledger-service: refund (ledger.funds_refunded)
 
- reconciler (раз в TXG_RECONCILE_INTERVAL_SECONDS): PSP GET /settlements ↔ ledger capture
-   ──► reconciliation_issues; потерянный webhook восстанавливается через GET /charges/{id} → psp_events + outbox
+ reconciler (раз в TXG_RECONCILE_INTERVAL_SECONDS): PSP GET /settlements ↔ ledger capture/refund
+   ──► reconciliation_issues; потерянный webhook: GET /charges/{id} или GET /refunds/{id} → psp_events + outbox
+   ──► обратная сверка: payments.status=charging старше TXG_RECONCILE_STUCK_SECONDS → GET /charges/{id};
+       есть списание → recover webhook; 404 → outbox ledger.charge_requested (kind=stuck_charging)
 ```
 
 ## 2. Сервисы
@@ -65,8 +67,8 @@
 | scoring-worker | `services.scoring_worker` | asyncio + `ProcessPoolExecutor` (батчи) | `transactions.enriched.v1` | `transactions.scored.v1` | 9103 |
 | decision-service | `services.decision_service` | asyncio | `transactions.scored.v1` | `decisions.v1`, PubSub `alerts.*`, `stats.tick` | 9104 |
 | ledger-service | `services.ledger_service` | asyncio, микробатч: до 200 событий в одной транзакции БД, до 4 батчей одновременно | `transactions.v1`, `decisions.v1`, `payments.v1` | Postgres (ledger, payments), `ledger.v1` | 9105 |
-| payments-service | `services.payments_service` | asyncio, httpx-клиент к PSP; 5xx/таймаут PSP — `InfrastructureError` (ожидание без retry/DLQ), 4xx — DLQ | `ledger.v1` (`ledger.charge_requested`), `payments.v1` (`refund.requested`, `psp.refund_failed`) | HTTP PSP `/charges`, `/refunds` | 9106 (metrics) |
-| psp-emulator | `services.psp_emulator` | asyncio (uvicorn); идемпотентность по `Idempotency-Key`, webhook'и с HMAC; сбои настраиваются через `TXG_PSP_*` и `POST /config` | HTTP | webhook → ingest-api `/webhooks/psp` | 8003 |
+| payments-service | `services.payments_service` | asyncio, httpx к PSP (семафор 128, pool 128); 5xx/таймаут — `InfrastructureError`, 4xx — DLQ; на нагрузке масштабируется (`make scale`) | `ledger.v1` (`ledger.charge_requested`), `payments.v1` (`refund.requested`, `psp.refund_failed`) | HTTP PSP `/charges`, `/refunds` | 9106 (metrics) |
+| psp-emulator | `services.psp_emulator` | asyncio (uvicorn), состояние и конфиг сбоев в Redis, поэтому масштабируется; на хост порт публикует `psp-lb` (nginx); идемпотентность по `Idempotency-Key` (запись одним Lua-скриптом), webhook'и с HMAC пачками на `/webhooks/psp:batch`; сбои через `TXG_PSP_*` и `POST /config` | HTTP | webhook → ingest-api `/webhooks/psp` | 8003 |
 | reconciler | `services.reconciler` | asyncio, цикл раз в `TXG_RECONCILE_INTERVAL_SECONDS`, под `pg_try_advisory_xact_lock` (один активный инстанс) | PSP `/settlements`, Postgres | `reconciliation_issues`, outbox (`payments.v1`) | 9107 (metrics) |
 | ws-gateway | `services.ws_gateway` | asyncio, 1 подписка PubSub → fan-out на WS-клиенты через очередь на клиента (1000 кадров, при переполнении кадр отбрасывается, `txg_ws_dropped_total`) | PubSub | WebSocket `/ws`, статика `dashboard/` | 8001 |
 | loadgen | `services.loadgen` | `multiprocessing` (N процессов) × asyncio: token bucket + `TXG_LOADGEN_CONCURRENCY` параллельных отправителей на процесс | PubSub `loadgen.control` | HTTP ingest-api или `transactions.v1` | 8002 (control API + metrics) |
@@ -136,7 +138,7 @@ payload: <схема события>
 
 Saga в ledger-service: `transaction.created` → hold. Затем `decision.made` approve → capture, decline → release (компенсация), review → hold остаётся. Транзакция и решение приходят из разных топиков, порядок между ними не гарантирован: если `decision.made` пришёл раньше hold, ledger ставит hold сам в той же транзакции БД, а поздний `transaction.created` становится no-op (UNIQUE). Ждать hold через retry нельзя: под нагрузкой это петля, где отставание по `transactions.v1` порождает retry, а retry увеличивает отставание. Транзакция рассчитывается один раз: повторная доставка в feature/scoring порождает новое решение с новым `event_id`, и если оно отличается (approve после decline), ledger ничего не меняет и возвращает уже записанный исход.
 
-Денежное ядро (`TXG_PSP_ENABLED=true`): hold проверяет лимиты (`account_limits`, иначе `TXG_LIMIT_PER_TX` / `TXG_LIMIT_DAILY` по сумме hold за UTC-сутки); при превышении hold не ставится и публикуется `ledger.limit_exceeded`. Approve переводит платёж в `charging` и публикует `ledger.charge_requested`; capture или release делает уже webhook PSP (`psp.charge_succeeded` / `psp.charge_failed`). Статусы `payments` (`domain/payments.py`): `charging → captured → partially_refunded → refunded`, либо `charging → failed`. Webhook дедуплицируется по `provider_event_id` (UNIQUE в `psp_events`), подпись HMAC-SHA256 с меткой времени (окно 5 мин). Refund резервирует сумму в `payments.refunded` при приёме запроса; `psp.refund_failed` возвращает резерв. При `TXG_PSP_ENABLED=false` approve делает capture сразу, как раньше (режим для нагрузки).
+Денежное ядро (`TXG_PSP_ENABLED=true`): hold проверяет лимиты (`account_limits`, иначе `TXG_LIMIT_PER_TX` / `TXG_LIMIT_DAILY` по сумме hold за UTC-сутки); при превышении hold не ставится и публикуется `ledger.limit_exceeded`. Approve переводит платёж в `charging` и публикует `ledger.charge_requested`; capture или release делает уже webhook PSP (`psp.charge_succeeded` / `psp.charge_failed`). Статусы `payments` (`domain/payments.py`): `charging → captured → partially_refunded → refunded`, либо `charging → failed`. Webhook дедуплицируется по `provider_event_id` (UNIQUE в `psp_events`), подпись HMAC-SHA256 с меткой времени (окно 5 мин). Refund резервирует сумму в `payments.reserved` при приёме запроса; `psp.refund_succeeded` переносит её в `refunded`, `psp.refund_failed` возвращает резерв (оба — только при переходе `refunds.status` из `pending`, поэтому повторная доставка безопасна). Decline после approve ничего не меняет: списание уже запрошено, исход решает PSP. При `TXG_PSP_ENABLED=false` approve делает capture сразу, как раньше (режим для нагрузки).
 
 Каждая операция ledger — один атомарный SQL (`INSERT … ON CONFLICT` + `UPDATE accounts`), без `SELECT FOR UPDATE`. События копятся в батч и коммитятся одной транзакцией: при коммите на каждое событие потолок задаёт fsync WAL (~1400 коммитов/с), и масштабирование не помогает. Внутри батча события сортируются по счёту (единый порядок блокировок между инстансами); если батч упал, события применяются по одному, и ошибка достаётся только виновному.
 
@@ -164,11 +166,11 @@ Saga в ledger-service: `transaction.created` → hold. Затем `decision.mad
 - `transactions` (PK `transaction_id`): сырая транзакция.
 - `outbox` (`id bigserial, aggregate_id, topic, key, payload jsonb, headers jsonb, created_at, published_at null`). Индекс по `published_at IS NULL`.
 - `accounts` (`account_id, balance, held`), `ledger_entries` (`id, transaction_id, account_id, kind, amount, refund_id null, created_at`). Частичные уникальные индексы: `(transaction_id, kind) WHERE refund_id IS NULL` (hold/capture/release) и `(refund_id) WHERE kind = 'refund'` (несколько частичных refund на транзакцию). Они обеспечивают идемпотентность ledger.
-- `payments` (PK `transaction_id`, `account_id, status, amount, captured, refunded, updated_at`): состояние платежа в PSP.
+- `payments` (PK `transaction_id`, `account_id, status, amount, captured, refunded, reserved, updated_at`): состояние платежа в PSP; `reserved` — сумма возвратов в полёте.
 - `refunds` (PK `refund_id`, `transaction_id, amount, status, idempotency_key` UNIQUE, `created_at`).
 - `psp_events` (`id, provider_event_id` UNIQUE, `event_type, payload jsonb, created_at`): входящие webhook'и, дедупликация.
 - `account_limits` (PK `account_id`, `per_tx, daily`): индивидуальные лимиты; без строки действуют `TXG_LIMIT_*`.
-- `reconciliation_issues` (`id, kind` (`missing_webhook`/`amount_mismatch`), `transaction_id, detail jsonb, resolved_at null, created_at`).
+- `reconciliation_issues` (`id, kind` (`missing_webhook`/`missing_refund_webhook`/`amount_mismatch`/`stuck_charging`), `transaction_id, detail jsonb, resolved_at null, created_at`).
 
 ## 7. ML
 
@@ -196,7 +198,9 @@ Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
 
 Потолок конвейера (замер на 16 ядрах, всё в одном compose): транзакция проходит пять консьюмеров (feature, scoring, decision и дважды ledger). Один feature-worker обрабатывает ~1700 сообщений/с (было ~1000 до hiredis, `max_batch_size` и бакетов), scoring и decision успевают за ним; ledger обрабатывает ~1180 сообщений/с, то есть ~590 tx/s (два события на транзакцию). С масштабированием полный конвейер вместе с ledger держит ~900–1000 tx/s, дальше упирается в CPU хоста; без ledger — до ~2000–2500 решений/с. Цифры выше этого показывают рост lag, а не обработку.
 
-Сценарий демонстрации (проверен на 900 RPS): поднять RPS → ledger-service первым упирается в CPU → в Grafana растёт consumer lag → `make scale s=ledger-service n=3` и `make scale s=feature-worker n=2` → rebalance (пауза, всплеск) → throughput ledger растёт примерно вдвое, lag уходит за ~4 минуты.
+С денежным ядром (`TXG_PSP_ENABLED=true`, `TXG_TRACE_SAMPLE_RATIO=0.01`, ledger ×5, payments ×4, psp-emulator ×3, сбои PSP 10% 5xx / 10% таймаутов / 20% дублей): 300 RPS держатся без роста lag, 450 — край (lag ledger или payments растёт), 600 на этом хосте недостижимы. На транзакцию приходится ~4 события ledger и ~4 события payments-service плюс webhook через ingest-api и outbox.
+
+Сценарий демонстрации (проверен на 900 RPS, `TXG_PSP_ENABLED=false`): поднять RPS → ledger-service первым упирается в CPU → в Grafana растёт consumer lag → `make scale s=ledger-service n=3` и `make scale s=feature-worker n=2` → rebalance (пауза, всплеск) → throughput ledger растёт примерно вдвое, lag уходит за ~4 минуты.
 
 ## 9. Наблюдаемость
 
@@ -224,7 +228,7 @@ Dashboard (`dashboard/index.html`, раздаётся ws-gateway):
 | `txg_loadgen_target_rps` / `txg_loadgen_sent_total` | gauge / counter | mode, process |
 | `txg_ws_connections` | gauge | instance |
 | `txg_ws_dropped_total` | counter | instance |
-| `txg_reconciliation_mismatches` | gauge | kind (missing_webhook/amount_mismatch — за последний прогон; open — незакрытые issues) |
+| `txg_reconciliation_mismatches` | gauge | kind (missing_webhook/missing_refund_webhook/amount_mismatch/stuck_charging — за последний прогон; open — незакрытые issues) |
 | `txg_reconciliation_runs_total` | counter | — |
 | `txg_psp_requests_total` | counter | op (charge/refund), outcome (ok/4xx/5xx/timeout/error) |
 | `txg_webhooks_total` | counter | outcome (ok/duplicate/bad_signature/stale) |
@@ -241,7 +245,7 @@ Consumer lag снимает `kafka-exporter` (`kafka_consumergroup_lag`).
 
 Алерты (Prometheus rules, для демонстрации): lag > 10k в течение 1 мин, DLQ rate > 0, e2e p99 > 2 s, `txg_reconciliation_mismatches > 0` в течение 2 мин (два прогона сверки по умолчанию).
 
-Переменные денежного ядра: `TXG_PSP_ENABLED` (по умолчанию `true`; `false` — capture сразу при approve, для нагрузки), `TXG_PSP_BASE_URL`, `TXG_PSP_WEBHOOK_URL`, `TXG_PSP_WEBHOOK_SECRET`, `TXG_PSP_HTTP_TIMEOUT_S`; сбои эмулятора: `TXG_PSP_FAIL_5XX_RATE`, `TXG_PSP_TIMEOUT_RATE`, `TXG_PSP_DELAY_MS`, `TXG_PSP_WEBHOOK_DUP_RATE`, `TXG_PSP_WEBHOOK_REORDER_DELAY_MS`, `TXG_PSP_WEBHOOK_LOSS_RATE`; лимиты `TXG_LIMIT_PER_TX`, `TXG_LIMIT_DAILY`; `TXG_RECONCILE_INTERVAL_SECONDS` (60).
+Переменные денежного ядра: `TXG_PSP_ENABLED` (по умолчанию `true`; `false` — capture сразу при approve, для нагрузки), `TXG_PSP_BASE_URL`, `TXG_PSP_WEBHOOK_URL`, `TXG_PSP_WEBHOOK_SECRET`, `TXG_PSP_HTTP_TIMEOUT_S` (по умолчанию 1 с); сбои эмулятора: `TXG_PSP_FAIL_5XX_RATE`, `TXG_PSP_TIMEOUT_RATE`, `TXG_PSP_DELAY_MS`, `TXG_PSP_WEBHOOK_DUP_RATE`, `TXG_PSP_WEBHOOK_REORDER_DELAY_MS`, `TXG_PSP_WEBHOOK_LOSS_RATE`, `TXG_PSP_DECLINE_RATE` (доля `charge.failed` с HTTP 200); лимиты `TXG_LIMIT_PER_TX`, `TXG_LIMIT_DAILY`; `TXG_RECONCILE_INTERVAL_SECONDS` (60), `TXG_RECONCILE_GRACE_SECONDS` (30: моложе — webhook ещё может быть в пути), `TXG_RECONCILE_LOOKBACK_SECONDS` (300: окно отчёта PSP; отчёт за сутки на сотнях тысяч списаний не укладывается в таймаут), `TXG_RECONCILE_STUCK_SECONDS` (300: payments в charging без прогресса — обратная сверка), `TXG_RECONCILE_HTTP_TIMEOUT_S` (30).
 
 ## 10. Порты (хост)
 
