@@ -147,5 +147,5 @@ def test_ledger_state_machine(session_factory: async_sessionmaker[AsyncSession])
             self._await(_check())
 
     run_state_machine_as_test(
-        LedgerSM, settings=settings(max_examples=30, stateful_step_count=15, deadline=None)
+        LedgerSM, settings=settings(max_examples=500, stateful_step_count=15, deadline=None)
     )

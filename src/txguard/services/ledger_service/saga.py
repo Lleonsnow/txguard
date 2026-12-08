@@ -7,7 +7,6 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from txguard.domain.payments import PaymentEvent, PaymentState, PaymentStatus, apply_payment_event
 from txguard.events.decision import Decision
 
 INITIAL_BALANCE = Decimal("100000")
@@ -44,11 +43,27 @@ _HOLD_SQL = text(
           AND spent.total + :amount <= lim.daily
         ON CONFLICT (transaction_id, kind) WHERE refund_id IS NULL DO NOTHING
         RETURNING amount
+    ),
+    acc AS (
+        INSERT INTO accounts (account_id, balance, held)
+        SELECT :account_id, :initial_balance, amount FROM entry
+        ON CONFLICT (account_id) DO UPDATE SET held = accounts.held + EXCLUDED.held
+        RETURNING balance
     )
-    INSERT INTO accounts (account_id, balance, held)
-    SELECT :account_id, :initial_balance, amount FROM entry
-    ON CONFLICT (account_id) DO UPDATE SET held = accounts.held + EXCLUDED.held
-    RETURNING balance
+    SELECT
+        COALESCE(
+            (SELECT balance FROM acc),
+            (SELECT balance FROM accounts WHERE account_id = :account_id),
+            :initial_balance
+        ) AS balance,
+        EXISTS (SELECT 1 FROM entry) AS created,
+        (
+            NOT EXISTS (SELECT 1 FROM entry)
+            AND NOT EXISTS (
+                SELECT 1 FROM ledger_entries
+                WHERE transaction_id = :transaction_id AND kind = 'hold'
+            )
+        ) AS limit_exceeded
     """
 )
 
@@ -77,6 +92,33 @@ _SETTLE_SQL = text(
     """
 )
 
+_SETTLE_DECLINE_SQL = text(
+    """
+    WITH entry AS (
+        INSERT INTO ledger_entries (transaction_id, account_id, kind, amount)
+        SELECT :transaction_id, :account_id, 'release', :amount
+        WHERE EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind = 'hold'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM payments WHERE transaction_id = :transaction_id
+        )
+        ON CONFLICT (transaction_id, kind) WHERE refund_id IS NULL DO NOTHING
+        RETURNING amount
+    )
+    UPDATE accounts
+    SET held = held - entry.amount
+    FROM entry
+    WHERE accounts.account_id = :account_id
+    RETURNING balance
+    """
+)
+
 _REFUND_SQL = text(
     """
     WITH entry AS (
@@ -97,12 +139,159 @@ _REFUND_SQL = text(
     """
 )
 
-_UPSERT_CHARGING = text(
+_CHARGE_REQUESTED_SQL = text(
     """
-    INSERT INTO payments (transaction_id, account_id, status, amount, captured, refunded)
-    VALUES (:transaction_id, :account_id, 'charging', :amount, 0, 0)
-    ON CONFLICT (transaction_id) DO NOTHING
-    RETURNING transaction_id
+    WITH inserted AS (
+        INSERT INTO payments (transaction_id, account_id, status, amount, captured, refunded)
+        SELECT :transaction_id, :account_id, 'charging', :amount, 0, 0
+        WHERE EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind = 'hold'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')
+        )
+        ON CONFLICT (transaction_id) DO NOTHING
+        RETURNING transaction_id
+    )
+    SELECT
+        CASE
+            WHEN EXISTS (
+                SELECT 1 FROM ledger_entries
+                WHERE transaction_id = :transaction_id AND kind = 'release'
+            ) THEN 'funds_released'
+            WHEN EXISTS (SELECT 1 FROM inserted)
+              OR EXISTS (SELECT 1 FROM payments WHERE transaction_id = :transaction_id)
+              OR EXISTS (
+                SELECT 1 FROM ledger_entries
+                WHERE transaction_id = :transaction_id AND kind = 'capture'
+              )
+              OR EXISTS (
+                SELECT 1 FROM ledger_entries
+                WHERE transaction_id = :transaction_id AND kind = 'hold'
+              )
+            THEN 'charge_requested'
+            ELSE NULL
+        END AS event_kind,
+        COALESCE(
+            (SELECT balance FROM accounts WHERE account_id = :account_id),
+            :initial_balance
+        ) AS balance
+    """
+)
+
+_PSP_CAPTURE_SQL = text(
+    """
+    WITH pay AS (
+        INSERT INTO payments (transaction_id, account_id, status, amount, captured, refunded)
+        VALUES (:transaction_id, :account_id, 'captured', :amount, :amount, 0)
+        ON CONFLICT (transaction_id) DO UPDATE
+        SET status = 'captured',
+            captured = EXCLUDED.captured,
+            refunded = 0,
+            updated_at = now()
+        WHERE payments.status = 'charging'
+        RETURNING transaction_id
+    ),
+    entry AS (
+        INSERT INTO ledger_entries (transaction_id, account_id, kind, amount)
+        SELECT :transaction_id, :account_id, 'capture', :amount
+        WHERE EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind = 'hold'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')
+        )
+        ON CONFLICT (transaction_id, kind) WHERE refund_id IS NULL DO NOTHING
+        RETURNING amount
+    )
+    UPDATE accounts
+    SET held = held - entry.amount,
+        balance = balance - entry.amount
+    FROM entry
+    WHERE accounts.account_id = :account_id
+    RETURNING balance
+    """
+)
+
+_PSP_RELEASE_SQL = text(
+    """
+    WITH updated AS (
+        UPDATE payments
+        SET status = 'failed', captured = 0, refunded = 0, updated_at = now()
+        WHERE transaction_id = :transaction_id AND status = 'charging'
+        RETURNING transaction_id
+    ),
+    entry AS (
+        INSERT INTO ledger_entries (transaction_id, account_id, kind, amount)
+        SELECT :transaction_id, :account_id, 'release', :amount
+        WHERE EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind = 'hold'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')
+        )
+        ON CONFLICT (transaction_id, kind) WHERE refund_id IS NULL DO NOTHING
+        RETURNING amount
+    )
+    UPDATE accounts
+    SET held = held - entry.amount
+    FROM entry
+    WHERE accounts.account_id = :account_id
+    RETURNING balance
+    """
+)
+
+_PSP_REFUND_SQL = text(
+    """
+    WITH moved AS (
+        UPDATE refunds SET status = 'succeeded'
+        WHERE refund_id = :refund_id AND status = 'pending'
+        RETURNING transaction_id, amount
+    ),
+    pay AS (
+        UPDATE payments p
+        SET status = CASE
+                WHEN p.status IN ('captured', 'partially_refunded')
+                     AND p.refunded + :amount <= p.captured
+                THEN CASE
+                    WHEN p.refunded + :amount >= p.captured THEN 'refunded'
+                    ELSE 'partially_refunded'
+                END
+                ELSE p.status
+            END,
+            refunded = CASE
+                WHEN p.status IN ('captured', 'partially_refunded')
+                     AND p.refunded + :amount <= p.captured
+                THEN p.refunded + :amount
+                ELSE p.refunded
+            END,
+            reserved = p.reserved - :amount,
+            updated_at = now()
+        FROM moved
+        WHERE p.transaction_id = moved.transaction_id
+        RETURNING p.transaction_id
+    ),
+    entry AS (
+        INSERT INTO ledger_entries (transaction_id, account_id, kind, amount, refund_id)
+        SELECT :transaction_id, :account_id, 'refund', :amount, :refund_id
+        WHERE EXISTS (
+            SELECT 1 FROM ledger_entries
+            WHERE transaction_id = :transaction_id AND kind = 'capture'
+        )
+        ON CONFLICT (refund_id) WHERE kind = 'refund' DO NOTHING
+        RETURNING amount
+    )
+    UPDATE accounts
+    SET balance = balance + entry.amount
+    FROM entry
+    WHERE accounts.account_id = :account_id
+    RETURNING balance
     """
 )
 
@@ -139,6 +328,17 @@ async def _hold_exists(session: AsyncSession, transaction_id: UUID) -> bool:
     return found is not None
 
 
+async def _settled_kind(session: AsyncSession, transaction_id: UUID) -> str | None:
+    kind = await session.scalar(
+        text(
+            "SELECT kind FROM ledger_entries"
+            " WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')"
+        ),
+        {"transaction_id": transaction_id},
+    )
+    return str(kind) if kind is not None else None
+
+
 async def apply_hold(
     session: AsyncSession,
     *,
@@ -150,27 +350,21 @@ async def apply_hold(
     day_start: datetime,
 ) -> tuple[Decimal, bool, bool]:
     """Returns (balance_after, created, limit_exceeded)."""
-    if await _hold_exists(session, transaction_id):
-        return await _balance(session, account_id), False, False
-
-    balance = await session.scalar(
-        _HOLD_SQL,
-        {
-            "transaction_id": transaction_id,
-            "account_id": account_id,
-            "amount": amount,
-            "initial_balance": INITIAL_BALANCE,
-            "default_per_tx": default_per_tx,
-            "default_daily": default_daily,
-            "day_start": day_start,
-        },
-    )
-    if balance is not None:
-        return balance, True, False
-
-    if await _hold_exists(session, transaction_id):
-        return await _balance(session, account_id), False, False
-    return await _balance(session, account_id), False, True
+    row = (
+        await session.execute(
+            _HOLD_SQL,
+            {
+                "transaction_id": transaction_id,
+                "account_id": account_id,
+                "amount": amount,
+                "initial_balance": INITIAL_BALANCE,
+                "default_per_tx": default_per_tx,
+                "default_daily": default_daily,
+                "day_start": day_start,
+            },
+        )
+    ).one()
+    return Decimal(str(row.balance)), bool(row.created), bool(row.limit_exceeded)
 
 
 async def apply_decision(
@@ -195,39 +389,41 @@ async def apply_decision(
         raise ValueError(f"unknown decision: {decision}")
 
     if decision == Decision.APPROVE and psp_enabled:
-        if not await _hold_exists(session, transaction_id):
-            raise HoldMissingError(f"hold missing for {transaction_id}")
-        settled = await session.scalar(
-            text(
-                "SELECT kind FROM ledger_entries"
-                " WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')"
-            ),
-            {"transaction_id": transaction_id},
-        )
-        if settled == "release":
-            return "funds_released", await _balance(session, account_id)
-        if settled == "capture":
-            return "charge_requested", await _balance(session, account_id)
-        payment_status = await session.scalar(
-            text("SELECT status FROM payments WHERE transaction_id = :transaction_id"),
-            {"transaction_id": transaction_id},
-        )
-        if payment_status is None:
+        row = (
             await session.execute(
-                _UPSERT_CHARGING,
+                _CHARGE_REQUESTED_SQL,
                 {
                     "transaction_id": transaction_id,
                     "account_id": account_id,
                     "amount": amount,
+                    "initial_balance": INITIAL_BALANCE,
                 },
             )
-        return "charge_requested", await _balance(session, account_id)
+        ).one()
+        if row.event_kind is None:
+            raise HoldMissingError(f"hold missing for {transaction_id}")
+        return str(row.event_kind), Decimal(str(row.balance))
 
-    if decision == Decision.DECLINE and await session.scalar(
-        text("SELECT 1 FROM payments WHERE transaction_id = :transaction_id"),
-        {"transaction_id": transaction_id},
-    ):
-        return None, await _balance(session, account_id)
+    if decision == Decision.DECLINE:
+        balance = await session.scalar(
+            _SETTLE_DECLINE_SQL,
+            {
+                "transaction_id": transaction_id,
+                "account_id": account_id,
+                "amount": amount,
+            },
+        )
+        if balance is not None:
+            return "funds_released", balance
+        if await session.scalar(
+            text("SELECT 1 FROM payments WHERE transaction_id = :transaction_id"),
+            {"transaction_id": transaction_id},
+        ):
+            return None, await _balance(session, account_id)
+        settled = await _settled_kind(session, transaction_id)
+        if settled is None:
+            raise HoldMissingError(f"hold missing for {transaction_id}")
+        return _EVENT_KIND[settled], await _balance(session, account_id)
 
     kind, event_kind = _SETTLE_KIND[decision]
     balance = await session.scalar(
@@ -241,13 +437,7 @@ async def apply_decision(
     )
     if balance is not None:
         return event_kind, balance
-    settled = await session.scalar(
-        text(
-            "SELECT kind FROM ledger_entries"
-            " WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')"
-        ),
-        {"transaction_id": transaction_id},
-    )
+    settled = await _settled_kind(session, transaction_id)
     if settled is None:
         raise HoldMissingError(f"hold missing for {transaction_id}")
     return _EVENT_KIND[settled], await _balance(session, account_id)
@@ -260,64 +450,17 @@ async def apply_psp_charge_succeeded(
     account_id: str,
     amount: Decimal,
 ) -> tuple[str | None, Decimal]:
-    row = await session.execute(
-        text(
-            "SELECT status, captured, refunded FROM payments WHERE transaction_id = :transaction_id"
-        ),
-        {"transaction_id": transaction_id},
-    )
-    payment = row.mappings().first()
-    if payment is None:
-        await session.execute(
-            _UPSERT_CHARGING,
-            {
-                "transaction_id": transaction_id,
-                "account_id": account_id,
-                "amount": amount,
-            },
-        )
-        state = PaymentState(PaymentStatus.CHARGING, Decimal("0"), Decimal("0"))
-    else:
-        state = PaymentState(
-            PaymentStatus(payment["status"]),
-            Decimal(payment["captured"]),
-            Decimal(payment["refunded"]),
-        )
-
-    result = apply_payment_event(state, PaymentEvent.CHARGE_SUCCEEDED, amount=amount)
-    if result.applied:
-        await session.execute(
-            text(
-                "UPDATE payments SET status = :status, captured = :captured,"
-                " refunded = :refunded, updated_at = now()"
-                " WHERE transaction_id = :transaction_id"
-            ),
-            {
-                "transaction_id": transaction_id,
-                "status": result.state.status.value,
-                "captured": result.state.captured,
-                "refunded": result.state.refunded,
-            },
-        )
-
     balance = await session.scalar(
-        _SETTLE_SQL,
+        _PSP_CAPTURE_SQL,
         {
             "transaction_id": transaction_id,
             "account_id": account_id,
-            "kind": "capture",
             "amount": amount,
         },
     )
     if balance is not None:
         return "funds_captured", balance
-    settled = await session.scalar(
-        text(
-            "SELECT kind FROM ledger_entries"
-            " WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')"
-        ),
-        {"transaction_id": transaction_id},
-    )
+    settled = await _settled_kind(session, transaction_id)
     if settled is None:
         if not await _hold_exists(session, transaction_id):
             raise HoldMissingError(f"hold missing for {transaction_id}")
@@ -332,53 +475,17 @@ async def apply_psp_charge_failed(
     account_id: str,
     amount: Decimal,
 ) -> tuple[str | None, Decimal]:
-    row = await session.execute(
-        text(
-            "SELECT status, captured, refunded FROM payments WHERE transaction_id = :transaction_id"
-        ),
-        {"transaction_id": transaction_id},
-    )
-    payment = row.mappings().first()
-    if payment is not None:
-        state = PaymentState(
-            PaymentStatus(payment["status"]),
-            Decimal(payment["captured"]),
-            Decimal(payment["refunded"]),
-        )
-        result = apply_payment_event(state, PaymentEvent.CHARGE_FAILED)
-        if result.applied:
-            await session.execute(
-                text(
-                    "UPDATE payments SET status = :status, captured = :captured,"
-                    " refunded = :refunded, updated_at = now()"
-                    " WHERE transaction_id = :transaction_id"
-                ),
-                {
-                    "transaction_id": transaction_id,
-                    "status": result.state.status.value,
-                    "captured": result.state.captured,
-                    "refunded": result.state.refunded,
-                },
-            )
-
     balance = await session.scalar(
-        _SETTLE_SQL,
+        _PSP_RELEASE_SQL,
         {
             "transaction_id": transaction_id,
             "account_id": account_id,
-            "kind": "release",
             "amount": amount,
         },
     )
     if balance is not None:
         return "funds_released", balance
-    settled = await session.scalar(
-        text(
-            "SELECT kind FROM ledger_entries"
-            " WHERE transaction_id = :transaction_id AND kind IN ('capture', 'release')"
-        ),
-        {"transaction_id": transaction_id},
-    )
+    settled = await _settled_kind(session, transaction_id)
     if settled is None:
         if not await _hold_exists(session, transaction_id):
             raise HoldMissingError(f"hold missing for {transaction_id}")
@@ -394,45 +501,8 @@ async def apply_psp_refund_succeeded(
     refund_id: UUID,
     amount: Decimal,
 ) -> tuple[str | None, Decimal]:
-    moved = await session.scalar(
-        text(
-            "UPDATE refunds SET status = 'succeeded'"
-            " WHERE refund_id = :refund_id AND status = 'pending'"
-            " RETURNING refund_id"
-        ),
-        {"refund_id": refund_id},
-    )
-    row = await session.execute(
-        text(
-            "SELECT status, captured, refunded FROM payments"
-            " WHERE transaction_id = :transaction_id FOR UPDATE"
-        ),
-        {"transaction_id": transaction_id},
-    )
-    payment = row.mappings().first()
-    if moved is not None and payment is not None:
-        state = PaymentState(
-            PaymentStatus(payment["status"]),
-            Decimal(payment["captured"]),
-            Decimal(payment["refunded"]),
-        )
-        result = apply_payment_event(state, PaymentEvent.REFUND_SUCCEEDED, amount=amount)
-        await session.execute(
-            text(
-                "UPDATE payments SET status = :status, refunded = :refunded,"
-                " reserved = reserved - :amount, updated_at = now()"
-                " WHERE transaction_id = :transaction_id"
-            ),
-            {
-                "transaction_id": transaction_id,
-                "status": result.state.status.value,
-                "refunded": result.state.refunded,
-                "amount": amount,
-            },
-        )
-
     balance = await session.scalar(
-        _REFUND_SQL,
+        _PSP_REFUND_SQL,
         {
             "transaction_id": transaction_id,
             "account_id": account_id,
