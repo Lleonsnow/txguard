@@ -27,3 +27,6 @@ models/
 
 # Docker / uv
 uv.lock.bak
+
+# Local scripts
+commit.sh
